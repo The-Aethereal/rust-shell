@@ -89,6 +89,17 @@ pub fn set_nonblocking(fd: impl AsFd) -> nix::Result<()> {
     fcntl(fd, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).map(drop)
 }
 
+/// Undoes `O_NONBLOCK`. The flag belongs to the open terminal and not to one
+/// process, so a command that sets it and exits leaves it set for the shell.
+pub fn set_blocking(fd: impl AsFd) {
+    if let Ok(flags) = fcntl(&fd, FcntlArg::F_GETFL) {
+        let flags = OFlag::from_bits_truncate(flags);
+        if flags.contains(OFlag::O_NONBLOCK) {
+            let _ = fcntl(&fd, FcntlArg::F_SETFL(flags - OFlag::O_NONBLOCK));
+        }
+    }
+}
+
 /// Bytes waiting in a pipe, asked through either end. Returns 0 if the
 /// platform cannot say.
 pub fn bytes_in_pipe(fd: impl AsFd) -> usize {

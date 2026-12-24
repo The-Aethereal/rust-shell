@@ -9,6 +9,7 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// The shell under test. `PITOT_TEST_BIN` replaces it, which is how the
@@ -113,6 +114,7 @@ pub struct Pty {
     log: String,
 }
 
+static STARTING: Mutex<()> = Mutex::new(());
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 impl Pty {
@@ -125,12 +127,15 @@ impl Pty {
     pub fn start_in(home: tempfile::TempDir, env: &[(&str, &str)]) -> Pty {
         let size = Winsize {
             ws_row: 50,
-            ws_col: 200,
+            ws_col: 500, // wide enough that the line editor never wraps a line
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
+        // The master side is close-on-exec, so that no shell holds a terminal
+        // open. macOS cannot set that while opening, so the lock keeps other
+        // tests from starting a shell in between, which would inherit it.
+        let lock = STARTING.lock().unwrap_or_else(PoisonError::into_inner);
         let pty = openpty(&size, None).unwrap();
-        // Close-on-exec, so that the shell does not hold its own terminal open.
         let master_fd = pty.master.as_raw_fd();
         assert_eq!(
             unsafe { libc::fcntl(master_fd, libc::F_SETFD, libc::FD_CLOEXEC) },
@@ -162,6 +167,7 @@ impl Pty {
             });
         }
         let child = cmd.spawn().unwrap();
+        drop(lock);
         drop(cmd); // closes this process's copies of the terminal
         let master = File::from(pty.master);
         let output = drain(master.try_clone().unwrap());
@@ -179,6 +185,10 @@ impl Pty {
 
     pub fn send(&mut self, bytes: &str) {
         self.master.write_all(bytes.as_bytes()).unwrap();
+    }
+
+    pub fn send_bytes(&mut self, bytes: &[u8]) {
+        self.master.write_all(bytes).unwrap();
     }
 
     /// Types a line and presses Enter.
@@ -220,13 +230,66 @@ impl Pty {
     /// Runs a command line and returns everything it printed, using a marker
     /// that cannot match the echo of the typed line.
     pub fn run(&mut self, line: &str) -> String {
-        self.line(&format!("{line}; echo '<'$?'>'"));
+        self.line(&format!("{line}; echo '<''@'$?'@>'"));
         self.expect("\r\n"); // the end of the echoed line
-        let mut out = self.expect("<");
-        let status = self.expect(">");
+        let mut out = self.expect("<@");
+        let status = self.expect("@>");
         self.expect("$ ");
         out += &format!("<{status}>");
         out.replace("\r\n", "\n")
+    }
+
+    /// Presses Enter and returns what the shell printed before its new prompt,
+    /// which is where it reports on jobs.
+    pub fn enter(&mut self) -> String {
+        self.send("\r");
+        self.expect("$ ").replace("\r\n", "\n")
+    }
+
+    pub fn pid(&self) -> i32 {
+        self.child.id().cast_signed()
+    }
+
+    /// The processes in the terminal's foreground group.
+    pub fn foreground(&self) -> Vec<Process> {
+        let all = processes();
+        let group = all.iter().find(|p| p.pid == self.pid()).unwrap().tpgid;
+        all.into_iter().filter(|p| p.pgid == group).collect()
+    }
+
+    /// The shell's own children, zombies included.
+    pub fn children(&self) -> Vec<Process> {
+        let mut all = processes();
+        all.retain(|p| p.ppid == self.pid());
+        all
+    }
+
+    /// Types a line and waits until all of `commands` run in the foreground,
+    /// so that a key pressed next reaches them. Returns them in that order.
+    pub fn start_job(&mut self, line: &str, commands: &[&str]) -> Vec<Process> {
+        self.line(line);
+        self.await_foreground(commands)
+    }
+
+    pub fn await_foreground(&self, commands: &[&str]) -> Vec<Process> {
+        let mut found = Vec::new();
+        eventually(&format!("{commands:?} in the foreground"), || {
+            let group = self.foreground();
+            let find = |c: &&str| group.iter().find(|p| p.command == **c).cloned();
+            found = commands.iter().filter_map(find).collect();
+            found.len() == commands.len()
+        });
+        found
+    }
+
+    /// Closes the terminal, as closing its window does.
+    pub fn hang_up(&mut self) {
+        // The reading thread has its own copy of the master side and is blocked
+        // in `read`. The echo of one more character wakes it, and it ends when
+        // it finds its receiver gone.
+        self.output = channel().1;
+        self.send("x");
+        self.master = File::open("/dev/null").unwrap();
     }
 
     pub fn wait_exit(&mut self) -> i32 {
@@ -239,6 +302,47 @@ impl Drop for Pty {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct Process {
+    pub pid: i32,
+    pub ppid: i32,
+    pub pgid: i32,
+    /// The foreground group of the terminal the process is on.
+    pub tpgid: i32,
+    pub stat: String,
+    pub command: String,
+}
+
+/// All processes, from `ps` with options that Linux and macOS share.
+pub fn processes() -> Vec<Process> {
+    let out = Command::new("ps")
+        .args(["-A", "-ww", "-o", "pid=", "-o", "ppid=", "-o", "pgid="])
+        .args(["-o", "tpgid=", "-o", "stat=", "-o", "command="])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let parse = |line: &str| {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        // Linux prints a missing id, such as that of a process that is just
+        // going away, as 2^32 - 1.
+        let n = |i: usize| words[i].parse().unwrap_or(-1);
+        Process {
+            pid: n(0),
+            ppid: n(1),
+            pgid: n(2),
+            tpgid: n(3),
+            stat: words[4].to_string(),
+            command: words[5..].join(" "),
+        }
+    };
+    text.lines().map(parse).collect()
+}
+
+pub fn is_alive(pid: i32) -> bool {
+    let running = |p: &Process| p.pid == pid && !p.stat.starts_with('Z');
+    processes().iter().any(running)
 }
 
 /// Polls until `check` passes, for state that changes asynchronously.

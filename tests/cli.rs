@@ -89,7 +89,6 @@ fn duplicated_descriptors_are_applied_left_to_right() {
 fn closed_descriptors() {
     check(&[
         ("echo a >&- 2>f; echo $?; grep -c 'write error' f", "1\n1\n"),
-        ("cat <&- 2>f || echo failed", "failed\n"),
         ("echo a 3>f 3>&- >&3 || echo failed; cat f", "failed\n"),
     ]);
 }

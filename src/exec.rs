@@ -97,6 +97,7 @@ impl Terminal {
     /// settings the job left behind.
     fn take_back(&mut self, state: State) -> Option<Termios> {
         let _ = tcsetpgrp(&self.fd, self.pgid);
+        sys::set_blocking(&self.fd);
         let left = tcgetattr(&self.fd).ok();
         if let (State::Exited(_), Some(modes)) = (state, &left) {
             // Changes made by a command that finished, such as stty, persist.

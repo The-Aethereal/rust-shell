@@ -31,8 +31,6 @@ impl LineEditor {
     pub fn new(history: Option<PathBuf>) -> rustyline::Result<LineEditor> {
         let config = Config::builder()
             .completion_type(CompletionType::List)
-            .history_ignore_space(true) // such lines are not recorded either
-            .auto_add_history(true)
             .max_history_size(10_000)?
             .build();
         let mut editor = Editor::with_config(config)?;
@@ -50,19 +48,24 @@ impl LineEditor {
         self.editor.history().iter().cloned().collect()
     }
 
+    /// Adds a line to the history, unless it repeats the last one. Returns
+    /// whether it was added.
+    pub fn remember(&mut self, line: &str) -> bool {
+        let added = self.editor.add_history_entry(line).unwrap_or(false);
+        if let Some(file) = self.history.as_ref().filter(|_| added) {
+            // Saved per line, so a crash or a second shell loses nothing.
+            let _ = self.editor.append_history(file);
+        }
+        added
+    }
+
     /// `path` is the shell's current `$PATH`, for completing command names.
     pub fn read_line(&mut self, prompt: &str, path: &[u8]) -> Line {
         if let Some(helper) = self.editor.helper_mut() {
             helper.path = path.to_vec();
         }
         match self.editor.readline(prompt) {
-            Ok(line) => {
-                if let Some(file) = &self.history {
-                    // Saved per line, so a crash or a second shell loses nothing.
-                    let _ = self.editor.append_history(file);
-                }
-                Line::Text(line)
-            }
+            Ok(line) => Line::Text(line),
             Err(ReadlineError::Interrupted) => Line::Interrupted,
             Err(ReadlineError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidData => {
                 crate::exec::warn("input is not valid UTF-8");
@@ -71,6 +74,22 @@ impl LineEditor {
             Err(_) => Line::Eof,
         }
     }
+}
+
+/// Escapes the characters that rustyline's file completion leaves alone but
+/// this shell's syntax does not. Within quotes they need no escaping.
+fn escape_rest(line: &str, start: usize, name: &str) -> String {
+    if line[..start].ends_with(['"', '\'']) {
+        return name.to_string();
+    }
+    let mut out = String::new();
+    for c in name.chars() {
+        if "()*?[]#".contains(c) && !out.ends_with('\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 struct ShellHelper {
@@ -105,7 +124,11 @@ impl Completer for ShellHelper {
                 .collect();
             return Ok((start, pairs));
         }
-        self.files.complete(line, pos, ctx)
+        let (start, mut pairs) = self.files.complete(line, pos, ctx)?;
+        for pair in &mut pairs {
+            pair.replacement = escape_rest(line, start, &pair.replacement);
+        }
+        Ok((start, pairs))
     }
 }
 

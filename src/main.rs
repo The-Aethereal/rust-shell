@@ -55,15 +55,18 @@ enum Input {
 }
 
 impl Input {
-    /// The next line with its newline, or `None` at the end.
-    fn next_line(&mut self, sh: &mut Shell, continued: bool) -> Option<Bytes> {
+    /// The next line with its newline, or `None` at the end. `so_far` holds the
+    /// earlier lines of an unfinished command.
+    fn next_line(&mut self, sh: &mut Shell, so_far: &[u8]) -> Option<Bytes> {
         match self {
             Input::Terminal(editor) => {
-                let prompt = if continued { "> " } else { "$ " };
+                let prompt = if so_far.is_empty() { "$ " } else { "> " };
                 let path = sh.env.get(b"PATH").unwrap_or_default();
                 match editor.read_line(prompt, path) {
                     Line::Text(line) => {
-                        if !line.starts_with(' ') && !line.trim().is_empty() {
+                        // A leading space keeps the whole command private.
+                        let private = [so_far, line.as_bytes()].concat().starts_with(b" ");
+                        if !private && !line.trim().is_empty() && editor.remember(&line) {
                             sh.history.push(line.clone());
                         }
                         Some([line.as_bytes(), b"\n"].concat())
@@ -119,7 +122,7 @@ impl Shell {
             if source.is_empty() {
                 self.report_jobs();
             }
-            let Some(line) = input.next_line(self, !source.is_empty()) else {
+            let Some(line) = input.next_line(self, &source) else {
                 if !source.is_empty() {
                     // An escaped newline at the very end continues nothing.
                     let text = source.strip_suffix(b"\\\n").unwrap_or(&source);
