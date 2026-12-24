@@ -145,7 +145,13 @@ It also returns the resource usage of that one child. `getrusage(RUSAGE_CHILDREN
 The recorder could turn failure into success. If the relay died, for example from SIGXFSZ under `ulimit -f`, the readers saw a clean end-of-file, and `seq 1000000 | wc -l` printed a wrong number with status 0. The fix has three parts: ignore the signal so that only the capture is affected, notice when a relay does not exit normally, and never call a capture complete before everything has ended. The tests `a_file_size_limit_does_not_cut_the_pipeline_short` and `a_pipeline_whose_relay_was_killed_fails` cover it.
 
 **What differs between Linux and macOS?**
-macOS has no `memfd_create`, so captures are files that are unlinked right after they are created. It has no `pipe2`, so close-on-exec is set separately, which is safe with one thread. `poll` reports a departed reader only if asked in a particular way (`reader_is_gone`). And a pipe's fill level cannot be read from the write end, which makes "busy" less precise.
+macOS has no `memfd_create`, so captures are files that are unlinked right after they are created. It has no `pipe2`, so close-on-exec is set separately, which is safe with one thread. `poll` reports a departed reader only if asked in a particular way (`reader_is_gone`). And a pipe's fill level cannot be read from the write end, which makes "busy" less precise. One difference first looked like a bug in pitot: on macOS a terminal read that was stopped and continued fails with EINTR, so `cat` ends after Ctrl-Z and `fg`. bash and zsh behave the same way there.
+
+**Tell me about a time you were wrong.**
+That EINTR failure. The first idea was that pitot restored signal defaults without `SA_RESTART`, and a commit "fixed" that. The test still failed. The next step should have come first: running the same keys through bash and zsh on the same machine. Both failed too, so nothing in pitot was at fault. The wrong fix was reverted, and the test now uses a job that does not read the terminal.
+
+**How do you test a race condition?**
+Some can be made visible. Most interactive tests ask `ps` for the terminal's foreground group before pressing a key, and `many_short_commands_get_the_right_status` runs many jobs that end at once. Others cannot be hit on demand, such as a Ctrl-C in the moment between `fork` and `exec`, or a process ID that is reused. For those the argument has to come from the design: signals stay blocked across the fork, and a finished process is never matched again. These have no automated test.
 
 **What would you do next?**
 Subshells and `$(...)`, since `fork` and the syntax tree already support the idea. For the recorder, more than one remembered pipeline, with a single memory budget for all of them.

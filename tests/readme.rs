@@ -1,14 +1,15 @@
-//! Runs every `console` block in the README and compares the output, so that
-//! the documentation cannot drift away from what the shell does.
+//! Runs every `console` block in the README on a pseudo-terminal and compares
+//! the output, so that the documentation cannot drift away from what the shell
+//! does. A line `^Z` in the output means that Ctrl-Z is pressed there.
 //!
-//! Only measured times are masked. They differ from run to run, so in the
-//! `flight` table the wall, cpu and busy columns are not compared.
+//! What differs from run to run is masked: measured times (so the wall, cpu and
+//! busy columns of `flight` are not compared) and process IDs.
 
 mod common;
 use common::Pty;
 
-/// Replaces durations such as `12ms`, `2.08s` and `<3ms` with `T`, and joins
-/// runs of blanks, because the columns are padded.
+/// Replaces durations such as `12ms`, `2.08s` and `<3ms` with `T` and the PID in
+/// `[1] 4711` with `PID`, and joins runs of blanks, because columns are padded.
 fn mask(text: &str) -> Vec<String> {
     let is_time = |w: &str| {
         let w = w.trim_start_matches('<');
@@ -18,8 +19,14 @@ fn mask(text: &str) -> Vec<String> {
         })
     };
     let lines = text.lines().map(|line| {
-        let words = line.split_whitespace();
-        let masked = words.map(|w| if is_time(w) { "T" } else { w });
+        let mut words: Vec<&str> = line.split_whitespace().collect();
+        if let [job, pid] = words.as_mut_slice()
+            && job.starts_with('[')
+            && pid.parse::<u32>().is_ok()
+        {
+            *pid = "PID";
+        }
+        let masked = words.iter().map(|w| if is_time(w) { "T" } else { w });
         masked.collect::<Vec<_>>().join(" ")
     });
     lines.filter(|l| !l.is_empty()).collect()
@@ -54,9 +61,17 @@ fn console_blocks_are_real() {
         std::os::unix::fs::symlink(demo, home.path().join("demo")).unwrap();
         let mut pty = Pty::start_in(home, &[]);
         for (command, expected) in session(block) {
-            let out = pty.run(&command);
-            let out = &out[..out.rfind('<').unwrap()]; // without the status
-            assert_eq!(mask(out), mask(&expected), "$ {command}\n{out}");
+            pty.line(&command);
+            pty.expect("\r\n"); // the end of the echoed line
+            if expected.lines().any(|l| l == "^Z") {
+                let stages: Vec<&str> = command.split(" | ").collect();
+                pty.await_foreground(&stages);
+                pty.send("\x1a");
+            }
+            // The line editor sends this code just before every prompt.
+            let out = pty.expect("\x1b[?2004h");
+            pty.expect("$ ");
+            assert_eq!(mask(&out), mask(&expected), "$ {command}\n{out}");
         }
     }
 }
