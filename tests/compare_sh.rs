@@ -1,9 +1,11 @@
-//! Differential tests: the same scripts run in pitot and in /bin/sh, and the
+//! Differential tests: the same scripts run in pitot and in dash, and the
 //! results must be the same.
 //!
-//! /bin/sh is dash on Ubuntu and bash 3.2 on macOS, so the scripts keep to what
-//! both agree on. In particular `echo` never gets a backslash or `-n`, and a
-//! status that only POSIX's "greater than zero" describes is tested with `||`.
+//! dash is `/bin/sh` on Debian and Ubuntu, and macOS has it as well. The
+//! scripts keep to what dash and current bash agree on. (bash 3.2, which is
+//! `/bin/sh` on macOS, differs from both in rare cases such as `''$x`.) So
+//! `echo` never gets a backslash or `-n`, and a status that POSIX only
+//! describes as "greater than zero" is tested with `||`.
 //! To check a new case, run bash in pitot's place, where it acts as `sh`:
 //!
 //! ```text
@@ -21,6 +23,16 @@ use std::process::Command;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+
+/// The shell to compare with.
+fn reference() -> &'static Path {
+    let dash = Path::new("/bin/dash");
+    if dash.exists() {
+        dash
+    } else {
+        Path::new("/bin/sh")
+    }
+}
 
 /// Scripts by topic. `args` prints each of its arguments in angle brackets,
 /// and `noshebang` and `locked` are described in `Bench::new`.
@@ -632,7 +644,7 @@ impl Bench {
         let mut report = String::new();
         for &mode in modes {
             let ours = self.run(&common::shell(), script, mode, flight);
-            let theirs = self.run(Path::new("/bin/sh"), script, mode, flight);
+            let theirs = self.run(reference(), script, mode, flight);
             if ours != theirs {
                 report += &format!("  run as {mode:?}:\n");
                 report += &format!("    pitot: {}\n", ours.describe(&theirs));

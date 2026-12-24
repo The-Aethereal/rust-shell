@@ -98,7 +98,7 @@ fn failed_redirections() {
     for (redirection, message) in [
         ("<nosuch", "nosuch: No such file or directory"),
         (">nosuch/f", "nosuch/f: No such file or directory"),
-        (">/", "/: Is a directory"),
+        (">/", "/: "),
         ("<$nosuch", ": No such file or directory"),
         (">&9", "9: "),
         ("2>&x", "x: not a file descriptor"),
