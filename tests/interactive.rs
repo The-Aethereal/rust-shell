@@ -226,14 +226,16 @@ fn a_background_job_that_is_killed_is_reported() {
 #[test]
 fn several_jobs_and_the_ways_to_name_them() {
     let mut p = Pty::start();
-    p.start_job("cat", &["cat"]);
+    // Not `cat`: on macOS a read from the terminal that is stopped and continued
+    // fails with EINTR, in every shell.
+    p.start_job("tail -f /dev/null", &["tail -f /dev/null"]);
     suspend(&mut p);
     p.line("sleep 31 &");
     p.expect("[2] ");
     p.expect("$ ");
     p.start_job("sleep 32", &["sleep 32"]);
     assert_eq!(suspend(&mut p), "[3]+ Stopped    sleep 32");
-    let table = "[1]- Stopped    cat\n[2]  Running    sleep 31 &\n[3]+ Stopped    sleep 32\n<0>";
+    let table = "[1]- Stopped    tail -f /dev/null\n[2]  Running    sleep 31 &\n[3]+ Stopped    sleep 32\n<0>";
     assert_eq!(p.run("jobs"), table);
 
     assert_eq!(p.run("fg %sleep"), "pitot: fg: %sleep: ambiguous job\n<1>");
@@ -242,9 +244,9 @@ fn several_jobs_and_the_ways_to_name_them() {
     // Each spec must bring back the right job. Stopping it again makes it the
     // current one.
     for (spec, command) in [
-        ("%-", "cat"),
+        ("%-", "tail -f /dev/null"),
         ("%2", "sleep 31"),
-        ("%c", "cat"),
+        ("%t", "tail -f /dev/null"),
         ("%-", "sleep 31"),
     ] {
         p.start_job(&format!("fg {spec}"), &[command]);
@@ -254,7 +256,7 @@ fn several_jobs_and_the_ways_to_name_them() {
     interrupt(&mut p);
     assert_eq!(
         p.run("jobs"),
-        "[1]+ Stopped    cat\n[3]- Stopped    sleep 32\n<0>"
+        "[1]+ Stopped    tail -f /dev/null\n[3]- Stopped    sleep 32\n<0>"
     );
     // The lowest free number is used again.
     p.line("sleep 33 &");
