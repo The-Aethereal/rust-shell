@@ -271,15 +271,24 @@ impl Pty {
         self.await_foreground(commands)
     }
 
-    pub fn await_foreground(&self, commands: &[&str]) -> Vec<Process> {
-        let mut found = Vec::new();
-        eventually(&format!("{commands:?} in the foreground"), || {
+    pub fn await_foreground(&mut self, commands: &[&str]) -> Vec<Process> {
+        let start = Instant::now();
+        loop {
             let group = self.foreground();
             let find = |c: &&str| group.iter().find(|p| p.command == **c).cloned();
-            found = commands.iter().filter_map(find).collect();
-            found.len() == commands.len()
-        });
-        found
+            let found: Vec<Process> = commands.iter().filter_map(find).collect();
+            if found.len() == commands.len() {
+                return found;
+            }
+            if start.elapsed() > TIMEOUT {
+                for bytes in self.output.try_iter() {
+                    self.log += &String::from_utf8_lossy(&bytes);
+                }
+                let (jobs, log) = (self.children(), &self.log);
+                panic!("{commands:?} not in the foreground\nchildren: {jobs:#?}\noutput:\n{log}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// Closes the terminal, as closing its window does.

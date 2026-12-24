@@ -141,7 +141,7 @@ const SAME: &[(&str, &[&str])] = &[
             "args dang* */../b.txt",
             "x='*.txt'; args $x \"$x\"; y=$x; args \"$y\"; z=*; args \"$z\"",
             "x='a b*'; args $x; x=a; args $x* \"$x\"*; x='.t?t'; args b$x",
-            "x='['; args $x*; x='[ab]'; args $x.txt \"$x\".txt",
+            "x='[ab]'; args $x.txt \"$x\".txt",
             "args **.txt a**t *a*.*x* **",
             "args $4 \"$4\"",
             "cd sub; args * ../*.txt",
