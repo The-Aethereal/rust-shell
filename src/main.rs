@@ -1,4 +1,7 @@
 #[allow(unused_imports)] 
+mod ast;
+mod lexer;
+mod parser;
 mod tokenizer;
 use tokenizer::{tokenize, Token};
 
