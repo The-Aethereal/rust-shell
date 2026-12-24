@@ -41,12 +41,110 @@ $ resume 1 | grep "status=500" | awk '{ print $3 }' | sort | uniq -c | sort -rn
 
 The commands are ordinary programs and need no wrapper or preparation. Tools such as [pipespy](https://github.com/junyu-w/pipespy) and [tapper](https://github.com/JoaquinCampo/tapper) offer similar views for a pipeline that you hand them as a string. A shell already owns the processes and the pipes, so here it works afterwards, on whatever you just ran.
 
-## What it does
+## At a glance
 
-- **Flight recorder:** `flight` reports each stage's exit status or signal, wall and CPU time, bytes in and out, and the bottleneck. `peek N` prints what stage N passed on. `resume N | ...` continues from it. Data that was cut short is never presented as complete.
-- **Job control:** `&`, `jobs`, `fg`, `bg`, `wait`, Ctrl-Z and Ctrl-C, with a process group per job and terminal handoff. This is the shell's own code, not a library's.
-- **Shell language:** pipelines, `&&`, `||`, `;`, `!`, redirections (`>` `>>` `<` `2>` `2>&1` and any descriptor from 0 to 9), variables, `export`, `$?` `$$` `$!` `$#` `$@` `$*`, quoting, field splitting and globbing. It follows POSIX sh where they overlap.
-- **Interactive use:** line editing, history, and tab completion for commands and files. Also `pitot script.sh` and `pitot -c '...'`.
+| | | Where to check |
+|---|---|---|
+| **Behaves like `sh`** | 334 scripts give the same output, exit status and files as dash, with the recorder off and on | [`compare_sh.rs`](tests/compare_sh.rs) |
+| **Tested where it is hard** | 38 tests drive the shell on a real pseudo-terminal: Ctrl-C, Ctrl-Z, terminal handoff, raw mode, zombies | [`interactive.rs`](tests/interactive.rs) |
+| **Honest about its data** | 46 tests for the recorder, several of which try to make it present partial data as complete | [`recorder.rs`](tests/recorder.rs) |
+| **Small unsafe surface** | 10 `unsafe` blocks, all in one file, each with a written justification | [`sys.rs`](src/sys.rs) |
+| **Measured** | Benchmarks against dash and bash, including the case where the recorder is 2.4 times slower | [Benchmarks](#benchmarks) |
+| **Portable** | Every push is tested on Linux and macOS | [CI](https://github.com/The-Aethereal/rust-shell/actions/workflows/ci.yml) |
+| **Documentation that runs** | Each `$` example in this file is executed by a test and its output compared | [`readme.rs`](tests/readme.rs) |
+
+It is about 3,700 lines of Rust without comments and tests. The only sizeable dependency is `rustyline`, for line editing. Process, signal and job control are the project's own code.
+
+## Contents
+
+- [A tour](#a-tour)
+- [Build and run](#build-and-run)
+- [How it works](#how-it-works)
+- [The flight recorder in depth](#the-flight-recorder-in-depth)
+- [Hard problems and how they are solved](#hard-problems-and-how-they-are-solved)
+- [Design decisions](#design-decisions)
+- [Testing](#testing)
+- [Benchmarks](#benchmarks)
+- [Reference](#reference)
+- [Known limits](#known-limits)
+- [Origin](#origin)
+
+## A tour
+
+### Finding the slow stage
+
+Every stage of this pipeline takes about a second of wall time, and none uses noticeable CPU time, so neither number says who is to blame. `busy` does: it is the time a stage had input waiting and room to write, so that only the stage itself was holding things up.
+
+```console
+$ seq 3 | sh -c 'sleep 1; cat' | sort -r
+3
+2
+1
+$ flight
+ #  exit          wall      cpu     busy         in        out  command
+ 1  0              1ms      0ms      1ms          -        6 B  seq 3
+ 2  0            1.00s      2ms    1.00s        6 B        6 B  sh -c 'sleep 1; cat'
+ 3  0            1.00s      0ms      1ms        6 B          -  sort -r
+bottleneck: stage 2 (`sh -c 'sleep 1; cat'`), busy for 1.00s of 1.00s
+```
+
+### Partial data is never passed off as complete
+
+The recorder keeps a limited amount of data. When something is missing, `peek` says so and exits with 1, and `resume` refuses unless you accept the risk with `--partial`.
+
+```console
+$ flight limit 1K
+$ seq 1000 | tail -1
+1000
+$ peek 1 | wc -c
+pitot: peek: incomplete: kept the first 1.0 KiB of 3.8 KiB
+1024
+$ resume 1 | tail -1
+pitot: resume: incomplete: kept the first 1.0 KiB of 3.8 KiB
+pitot: use `resume --partial 1 | ...` to continue with what was kept
+```
+
+### Job control
+
+Ctrl-Z stops the whole pipeline and gives the terminal back to the shell. `fg` returns the terminal to the job, which carries on where it was.
+
+```console
+$ sleep 3 | wc -l
+^Z
+[1]+ Stopped    sleep 3 | wc -l
+$ sleep 2 &
+[2] 4711
+$ jobs
+[1]+ Stopped    sleep 3 | wc -l
+[2]- Running    sleep 2 &
+$ wait %2
+$ fg
+sleep 3 | wc -l
+0
+```
+
+### Everyday shell use, and clear errors
+
+```console
+$ export NAME="two words"; echo "$NAME" | tr a-z A-Z
+TWO WORDS
+$ grep -q x /dev/null || echo "grep returned $?"
+grep returned 1
+$ echo hidden >/dev/null 2>&1 && echo ok
+ok
+$ sh -c 'kill -9 $$'; echo $?
+pitot: sh -c 'kill -9 $$': killed by SIGKILL
+137
+$ nosuchcmd | wc -l
+pitot: nosuchcmd: command not found
+0
+$ ls | | wc
+pitot: syntax error: unexpected `|`
+$ echo $(date)
+pitot: syntax error: command substitution and arithmetic are not supported
+```
+
+What the shell does not support, it refuses. It never runs a line that it only half understands.
 
 ## Build and run
 
@@ -58,49 +156,208 @@ cd rust-shell
 cargo run --release
 ```
 
-## Architecture
+The demo at the top uses the script [`demo/fetch-logs`](demo/fetch-logs), so you can repeat it as shown.
+
+## How it works
 
 ```mermaid
 flowchart LR
-  I[Input: terminal, script, -c] --> L[lexer] --> P[parser] --> E[executor]
-  E --> X[expansion]
-  E -->|fork, exec| S[stages]
-  E --> J[job table]
-  E -->|fork| R[relay]
-  S <-->|pipes| R
-  R --> C[(captures and counters)]
+  I[Terminal, script or -c] --> L[Lexer]
+  L --> P[Parser]
+  P --> T[Syntax tree]
+  T --> E[Executor]
+  E --> X[Expansion]
+  E --> S[Stages]
+  E --> R[Relay]
+  E --> J[Job table]
+  S <--> R
+  R --> C[Captures and counters]
   C --> F[flight, peek, resume]
+  J --> F
 ```
 
-| File | Role |
+| Files | Role |
 |---|---|
+| [`main.rs`](src/main.rs), [`editor.rs`](src/editor.rs) | Input: terminal with line editing, history and completion, or a script, or `-c` |
 | [`lexer.rs`](src/lexer.rs), [`parser.rs`](src/parser.rs), [`ast.rs`](src/ast.rs) | Bytes to tokens to syntax tree. Tells unfinished input from wrong input |
-| [`expand.rs`](src/expand.rs), [`glob.rs`](src/glob.rs), [`env.rs`](src/env.rs) | Variables, field splitting, pathname expansion |
+| [`expand.rs`](src/expand.rs), [`glob.rs`](src/glob.rs), [`env.rs`](src/env.rs) | Tilde, variables, field splitting, file name patterns |
 | [`exec.rs`](src/exec.rs), [`redirect.rs`](src/redirect.rs) | Forking, pipes, process groups, terminal handoff, redirections |
-| [`jobs.rs`](src/jobs.rs) | The job table and the only place that calls wait |
+| [`jobs.rs`](src/jobs.rs) | The job table, and the only place that waits for children |
 | [`relay.rs`](src/relay.rs) | The process between the stages of a recorded pipeline |
-| [`flight.rs`](src/flight.rs) | What the recording means: completeness, bottleneck, report |
-| [`builtins.rs`](src/builtins.rs), [`editor.rs`](src/editor.rs), [`main.rs`](src/main.rs) | Builtins, line editing, input loop |
-| [`sys.rs`](src/sys.rs) | Every `unsafe` block, each with its justification |
+| [`flight.rs`](src/flight.rs) | What a recording means: is it complete, which stage was slow, the report |
+| [`builtins.rs`](src/builtins.rs) | `cd`, `echo`, `jobs`, `fg`, `flight`, `peek` and the others |
+| [`sys.rs`](src/sys.rs) | Every `unsafe` block, behind safe functions |
 
-A recorded pipeline has a pipe on each side of a relay process, which copies the data, counts it and keeps the first 64 MiB per link:
+### The life of one command line
+
+What happens between pressing Enter on `seq 9 | sort -r` and the next prompt:
+
+```mermaid
+sequenceDiagram
+  participant U as Terminal
+  participant S as pitot
+  participant R as Relay
+  participant A as seq
+  participant B as sort
+  U->>S: line of text
+  Note over S: lex, parse, expand
+  S->>R: create pipes, fork
+  Note over S: hold back Ctrl-C and Ctrl-Z
+  S->>A: fork into a new process group
+  S->>B: fork into the same group
+  Note over S: let the signals through again
+  S->>U: hand the terminal to the group
+  A->>R: writes its output
+  R->>B: passes it on, counts it, keeps a copy
+  A-->>S: exits
+  B-->>S: exits
+  Note over S: record status, wall and CPU time
+  S->>U: take the terminal back, prompt
+```
+
+1. **Read.** If the input is unfinished, for example inside an open quote, the shell asks for another line. Wrong input is reported at once.
+2. **Expand.** Variables are replaced just before the command runs, so `x=1; echo $x` sees the new value. Every part of a word remembers whether it was quoted, because only unquoted text is split or matched against file names.
+3. **Connect.** Each stage gets its pipe ends, and *every* other copy is closed. One forgotten copy of a write end, and the reader would wait for end-of-file forever.
+4. **Fork.** All stages join one process group, so that Ctrl-C reaches all of them and not the shell.
+5. **Wait.** The shell accepts news from *any* child and files it in the job table, so nothing about background jobs is lost meanwhile.
+6. **Take back the terminal**, with its settings, in case a program such as `vi` was killed and left them changed.
+
+## The flight recorder in depth
+
+A recorded pipeline has a pipe on each side of a relay process:
 
 ```text
 stage 1 ──pipe──> relay ──pipe──> stage 2 ──pipe──> relay ──pipe──> stage 3 ──> terminal
+                    │                                 │
+              count and keep                    count and keep
 ```
+
+It is one relay process for all links. It waits with `poll`, holds at most one 64 KiB buffer per link, and does not read more until that has been delivered. A slow reader therefore still slows its writer down, and an endless stream runs in constant memory.
+
+### Choosing how to capture
+
+The design was chosen by an experiment before the recorder was written. It is still in the repository: `cargo run --release --example capture_modes`.
+
+| Method | Median MB/s | Verdict |
+|---|---:|---|
+| One direct pipe, no recording | 2144 | The baseline |
+| Copy with `read` and `write`, keep nothing | 2304 | Copying itself costs no throughput |
+| **Copy, keep the first 64 MiB in memory** | **2274** | **Chosen** |
+| Copy, keep everything in memory | 262 | Memory is the cost, not copying |
+| `splice`, keep nothing | 1537 | Zero-copy is slower here, and Linux-only |
+| Copy, keep everything on disk (100 MB) | 674 | Slow, and leaves data on the disk |
+| `tee` and `splice` to disk (100 MB) | 559 | The same, and Linux-only |
+
+Why should an extra process not be slower? It adds a second buffer, so that writer and reader wait for each other less often, and it runs on another core. The [benchmarks](#benchmarks) show where this stops being true.
+
+### When is a capture complete?
+
+```mermaid
+flowchart TD
+  A{Has the whole pipeline ended?} -->|no| N[Incomplete]
+  A -->|yes| B{Did the reader stop early?}
+  B -->|yes| N
+  B -->|no| C{Was the writer killed?}
+  C -->|yes| N
+  C -->|no| D{Was every byte kept?}
+  D -->|no| N
+  D -->|yes| E{Was the data it worked on complete?}
+  E -->|no| N
+  E -->|yes| Y[Complete: resume accepts it]
+```
+
+The last question matters most. If stage 2 was killed, stage 3 may exit cleanly with a wrong result, so its capture is marked too. A plain non-zero exit does not count as damage, because `grep` returns 1 when it finds nothing. `flight` shows the exit code instead.
+
+### Early exit
+
+`yes | head -1` has to end. When `head` exits, the relay closes its side of the pipe from `yes`, whose next write then raises SIGPIPE, as it would without a relay. This also works while no data is moving, because the relay asks the kernel to be told about closed pipes.
+
+### Continuing with `resume`
+
+`resume 3 | sort -rn` starts a process that writes the kept output of stage 3 into a pipe, and connects the new stages to it. The new recording takes over stages 1 to 3, so the numbers stay the same, and you can repeat `resume 3 | ...` while you edit the end of the pipeline.
+
+### Privacy
+
+Captures have no name in the file system: they are in memory on Linux, and in a deleted file on macOS. They vanish with the shell, even after a crash. A line that starts with a space is neither recorded nor put into the history. `flight limit 0` keeps the numbers without the data.
+
+## Hard problems and how they are solved
+
+A shell that works in a demo is quick to write. Most of the work is in cases like these. Unless noted, each has a test, named in the last column.
+
+### Processes and signals
+
+| Problem | If ignored | What pitot does | Test |
+|---|---|---|---|
+| Code between `fork` and `exec` | In a program with threads, another thread may hold a lock that the child then waits for forever | Never starts a thread, so a forked child may safely run builtins. This is why the relay is a process | By design |
+| Ctrl-C just after `fork` | The child still has the shell's signal handler, and the keypress is lost | Holds the signals back during the fork. They take effect once the child has its own settings | Too brief to test reliably |
+| A stage reads the terminal before it owns it | It is stopped by SIGTTIN, now and then | Both the parent and the child set the process group and hand over the terminal | `each_job_is_a_process_group_and_gets_the_terminal_in_the_foreground` |
+| A program dies in raw mode | No echo and no line breaks at the prompt | Saves the terminal's settings and restores them, but keeps changes by a command that ended normally, such as `stty` | `raw_mode_ends_with_a_program_that_is_killed_or_stopped` |
+| Ctrl-C during `sleep 9 \|\| echo x` | The rest of the line runs, although the user wanted to stop | Remembers the interrupt itself and does not guess from exit status 130 | `ctrl_c_abandons_the_right_side_of_or` |
+| The parent ignored SIGCHLD | The kernel discards exit statuses, and every failure looks like success | Restores the default at startup | `an_inherited_ignored_sigchld_does_not_hide_failures` |
+| The shell exits | A script that started it never gets the terminal back | Returns the terminal to the group that had it before | `the_terminal_is_handed_back_on_exit` |
+
+### Files and input
+
+| Problem | If ignored | What pitot does | Test |
+|---|---|---|---|
+| `3>file` could overwrite one of the shell's own descriptors | Unrelated features break | Keeps its own descriptors at 10 and above. Scripts can only name 0 to 9, and get an error for one that they have not opened | `failed_redirections` |
+| Commands share the script's input | A shell that reads ahead swallows data meant for `cat` | Reads standard input one byte at a time | `commands_read_what_follows_them_in_the_input` |
+| File names that are not UTF-8 | A crash | Works on bytes throughout | `invalid_utf8_is_passed_through` |
+| `cd link; cd ..` | Ends up next to the link's target | Tracks the logical path, as POSIX asks | `cd_follows_the_logical_path` |
+| 200 stages with 256 descriptors | "Too many open files" | Makes each pipe just before it is needed | `a_pipeline_of_200_stages_fits_in_the_macos_descriptor_limit` |
+
+### The recorder's promises
+
+| Problem | If ignored | What pitot does | Test |
+|---|---|---|---|
+| The relay is killed | Readers see a normal end of data, and the pipeline succeeds with a wrong result | Notices, says so, and makes the pipeline fail | `a_pipeline_whose_relay_was_killed_fails` |
+| `ulimit -f` applies to captures too | The kernel kills the relay in mid-stream | Loses only the capture, never the data | `a_file_size_limit_does_not_cut_the_pipeline_short` |
+| A writer is killed in the background | Its output passes for complete until the shell looks | Collects news about children before every answer | `a_writer_killed_in_the_background_is_not_complete` |
+| A leftover process holds a pipe open | The shell hangs | Waits for the stages only, and lets the relay finish by itself | `a_leftover_grandchild_does_not_hang_the_shell` |
+| The relay inherits the shell's output | `pitot ... \| cat` waits for a background job | Closes every descriptor that the relay does not need | `the_relay_does_not_hold_inherited_descriptors` |
+| Time spent stopped with Ctrl-Z | The wrong stage is called the bottleneck | Tells the relay when the job is stopped | `time_spent_stopped_is_not_counted` |
 
 ## Design decisions
 
-| Decision | Why | What it costs |
-|---|---|---|
-| **The relay is a separate process**, not a thread or a loop in the shell | The shell stays single-threaded, so a forked child may safely run builtins. Data keeps flowing while the shell waits at the prompt | One more fork per pipeline |
-| **Copy with `read` and `write`**, not `tee` and `splice` | In [the experiment](examples/capture_modes.rs) that led to this design, copying was as fast as a direct pipe. `splice` was not faster and is Linux-only | The relay uses CPU time of its own |
-| **Keep a prefix in memory** (memfd on Linux, an unlinked file on macOS) | Only a prefix can be fed to a new stage and still mean the same. Nothing has a name on disk, so nothing is left behind | Memory: up to 64 MiB for each link |
-| **Never touch the last stage's output** | Programs still see a terminal, so colours, pagers and editors work | The bytes it prints to the terminal are not counted (shown as `-`) |
-| **Complete only when proven:** the pipeline has ended, the writer closed its output and was not killed, and everything was kept | Otherwise `peek` exits with 1 and `resume` refuses, unless given `--partial` | Some refusals are stricter than necessary |
-| **Bottleneck = longest "busy" time**, when a stage had input waiting and room to write | Every stage of a pipeline has about the same wall time, and CPU time misses a stage that waits for a disk or a network | It is sampled, not exact |
+| Decision | Alternatives | Why | What it costs |
+|---|---|---|---|
+| **One relay process** per pipeline | A thread, a loop in the shell, a `tee` per link | The shell stays single-threaded, and data keeps flowing while it waits at the prompt | One more fork, and all links share one core |
+| **Keep a prefix** | The end, or a sample | Only a prefix can be fed to a new stage and still mean the same | The end of a huge log is not kept |
+| **Never touch the last stage's output** | Record that as well | Programs still see a terminal, so colours, pagers and editors work | Bytes printed to the terminal are not counted, shown as `-` |
+| **Complete only when proven** | Warn, or trust the exit status | A wrong answer is worse than none | It sometimes refuses data that would have been fine |
+| **Bottleneck by busy time** | CPU time or wall time | Wall time is about the same for all stages, and CPU time misses waiting for disks and networks | Sampled, not exact |
+| **Collect finished background jobs at the prompt** | A SIGCHLD handler | A handler would change the job table at arbitrary moments | A finished job stays a zombie until the next prompt |
+| **Use a library for line editing** | Write one | It is a large problem of its own and says little about processes | One dependency |
+| **Off in scripts** | Always on | Scripts have nobody to ask "what happened?" and should cost nothing extra | Turn it on with `PITOT_FLIGHT=on` |
 
-[docs/INTERVIEW.md](docs/INTERVIEW.md) explains the hard parts and the alternatives in more depth.
+[docs/INTERVIEW.md](docs/INTERVIEW.md) goes through the hard parts in more depth, with likely questions and answers.
+
+## Testing
+
+`cargo test` runs 192 tests in about 20 seconds once built. CI runs them in debug and release builds on Linux and macOS, with rustfmt and with clippy warnings treated as errors.
+
+| Suite | Tests | What it checks |
+|---|---:|---|
+| Unit tests in [`src/`](src) | 38 | Lexer, parser, expansion, globbing, job states, one relay link at a time. Includes 20,000 random inputs that must not crash the parser |
+| [`compare_sh.rs`](tests/compare_sh.rs) | 4 | 334 scripts against dash, as `-c`, as a file and on standard input where possible. Then everything again with the recorder on, to prove that recording changes nothing |
+| [`interactive.rs`](tests/interactive.rs) | 38 | Signals, job control, history and completion on a pseudo-terminal |
+| [`recorder.rs`](tests/recorder.rs) | 46 | Counts, limits, endless streams, killed stages, a killed relay |
+| [`regressions.rs`](tests/regressions.rs) | 31 | One for each bug of the original version. All 31 fail on it |
+| [`cli.rs`](tests/cli.rs) | 34 | Redirections, variables, exit statuses, scripts, `cd`, failure cases |
+| [`readme.rs`](tests/readme.rs) | 1 | The examples in this file |
+
+Three things keep these tests honest:
+
+- **Deliberate differences are tested as well.** `compare_sh.rs` lists where pitot is meant to differ from dash, with a reason for each, and fails if one of them stops differing.
+- **Regression tests must fail first.** Setting `PITOT_TEST_BIN` runs a suite against any other binary, which is how the regressions were checked against the original shell.
+- **Interactive tests wait for facts.** They ask `ps` which process group owns the terminal before they press a key, and do not hope that a pause was long enough.
+
+### What testing turned up
+
+The first version that seemed to work had serious faults left. Two examples:
+
+- **Failure turned into success.** Under `ulimit -f`, `seq 1000000 | wc -l` printed a wrong number with status 0: the kernel had killed the relay, and its readers saw what looked like the normal end of the data. Fixing this led to the rule that nothing counts as complete until everything has ended.
+- **A bug that was not there.** On macOS, `cat` failed with "Interrupted system call" after Ctrl-Z and `fg`. A first fix in pitot changed nothing. Running the same keys through bash and zsh showed the same failure, so it is how macOS behaves. The fix was reverted, and both commits are still in the history.
 
 ## Benchmarks
 
@@ -130,18 +387,37 @@ What the recorder is for: changing the last stages of a pipeline whose first sta
 | first run, then the edited pipeline again | 1181.2 ms (1163.3-1217.6) |
 | first run, then `resume 3 \| ...` | 629.5 ms (601.8-661.9) |
 
-## Tests
+## Reference
 
-`cargo test` runs all of these. CI runs them on Linux and macOS, together with rustfmt and clippy with warnings denied.
+### Commands of the shell itself
 
-| Suite | What it checks |
+| Command | What it does |
 |---|---|
-| [`compare_sh.rs`](tests/compare_sh.rs) | 334 scripts give the same output, exit status and files as dash (`sh` on Debian and Ubuntu), with the recorder off and on |
-| [`interactive.rs`](tests/interactive.rs) | Signals, job control, history and completion on a real pseudo-terminal |
-| [`recorder.rs`](tests/recorder.rs) | The recorder, including killed stages, a killed relay, limits and endless streams |
-| [`regressions.rs`](tests/regressions.rs) | One test for each bug of the original implementation. All of them fail on it |
-| [`cli.rs`](tests/cli.rs) | Everything else, end to end |
-| [`readme.rs`](tests/readme.rs) | Runs the examples in this file and compares the output, except for the times |
+| `flight` | Report on the last pipeline |
+| `flight on`, `off`, `clear` | Turn recording on or off, forget the last recording |
+| `flight limit [SIZE]` | Show or set how much data is kept per link, such as `64M`. With `0`, only the numbers |
+| `peek N` | Print what stage N passed on. Exits with 1 if that is incomplete |
+| `resume [--partial] N \| ...` | Continue from stage N's output with new stages |
+| `jobs [-l]`, `fg [%N]`, `bg [%N]` | List jobs, continue one in the foreground or background. Also `%+`, `%-` and `%name` |
+| `wait [%N or PID]` | Wait for background jobs |
+| `cd [-L or -P] [DIR]`, `cd -`, `pwd [-P]` | Change and show the directory |
+| `export`, `unset` | Manage variables |
+| `echo [-n]`, `type`, `history`, `exit [N]`, `:` | As usual |
+
+### Language
+
+- **Pipelines and lists:** `|`, `&&`, `||`, `;`, `&`, `!`
+- **Redirections:** `<`, `>`, `>|`, `>>`, `N>`, `N>&M`, `N>&-`, for descriptors 0 to 9
+- **Parameters:** `$name`, `${name}`, `$1`, `$#`, `$@`, `$*`, `$?`, `$$`, `$!`, and assignments before a command
+- **Quoting:** `'...'`, `"..."`, `\`, line continuation and comments
+- **Expansion:** `~`, field splitting with `IFS`, and `*`, `?`, `[a-z]`, `[!x]`, `[[:digit:]]`
+
+### Settings
+
+| Variable | Meaning |
+|---|---|
+| `PITOT_FLIGHT` | `on`, `off`, or a size that also turns the recorder on |
+| `PITOT_HISTORY` | The history file. The default is `~/.pitot_history` |
 
 ## Known limits
 
@@ -164,4 +440,13 @@ What the recorder is for: changing the last stages of a pipeline whose first sta
 
 ## Origin
 
-This started from the [CodeCrafters](https://codecrafters.io) "Build your own shell" challenge. The tutorial version is in the [first commits](https://github.com/The-Aethereal/rust-shell/commits/54b4979); the lexer, executor, job control and recorder have been written since.
+This started from the [CodeCrafters](https://codecrafters.io) "Build your own shell" challenge. The [tutorial version](https://github.com/The-Aethereal/rust-shell/tree/54b4979) had about 370 lines and three builtins.
+
+| | Tutorial version | Now |
+|---|---|---|
+| Parsing | Tokens examined ad hoc. `\| ls` crashed it | Lexer, parser and syntax tree. Bad input gives an error |
+| Pipelines | External commands only, status always 0 | Any mix with builtins, with correct statuses |
+| Ctrl-C | Killed the shell | Stops the job |
+| End of input | Printed prompts forever | Ends the shell |
+| Job control, redirections, variables | None | Complete within the [limits](#known-limits) above |
+| Tests | None | 192, on Linux and macOS |
