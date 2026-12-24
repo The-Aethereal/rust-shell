@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v5
+      # The oldest toolchain the project claims to support.
+      - run: rustup toolchain install 1.91 --profile minimal --component rustfmt,clippy && rustup default 1.91
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: set -o pipefail; cargo test --locked --no-fail-fast 2>&1 | tee test.log
+        shell: bash
+      - run: set -o pipefail; cargo test --locked --no-fail-fast --release 2>&1 | tee test.log
+        shell: bash
+      - name: Show failures as an annotation
+        if: failure()
+        shell: bash
+        run: |
+          test -f test.log || exit 0
+          text=$(grep -v ' ok$' test.log | grep -A 400 '^failures:' | cut -c 1-300 | head -c 3500)
+          text=${text//'%'/'%25'}; text=${text//$'\r'/}; text=${text//$'\n'/'%0A'}
+          echo "::error title=Test failures on ${{ matrix.os }}::$text"

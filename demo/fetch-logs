@@ -1,0 +1,13 @@
+#!/bin/sh
+# Stands in for a slow source such as `kubectl logs` or a database export:
+# waits two seconds, then prints the same 200,000 log lines every time.
+sleep 2
+awk 'BEGIN {
+  split("/cart /login /search /checkout /health", path, " ")
+  for (i = 0; i < 200000; i++) {
+    x = (x * 421 + 1663) % 7875
+    status = x % 40 == 0 ? 500 : 200
+    printf "10:%02d:%02d GET %s status=%d %dms\n",
+      i / 3600 % 60, i / 60 % 60, path[x % 7 % 5 + 1], status, x % 90 + 3
+  }
+}'

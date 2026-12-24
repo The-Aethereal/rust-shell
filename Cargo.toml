@@ -1,12 +1,24 @@
 [package]
-name = "codecrafters-shell"
+name = "pitot"
 version = "0.1.0"
-authors = ["Codecrafters <hello@codecrafters.io>"]
+authors = ["Suryansh Saxena"]
+description = "A Unix shell with a flight recorder for pipelines"
+repository = "https://github.com/The-Aethereal/rust-shell"
 edition = "2024"
 rust-version = "1.91"
 
 [dependencies]
-anyhow = "1.0.68"                                # error handling
-bytes = "1.3.0"                                  # helps manage buffers
-nix = {version="0.30.1", features = ["process","fs"]}
-thiserror = "1.0.38"                             # error handling
+libc = "0.2"
+nix = { version = "0.32", features = ["process", "fs", "signal", "term", "poll"] }
+rustyline = { version = "18", default-features = false, features = [
+    "with-file-history",
+    "buffer-redux", # keeps what is typed while a command runs
+] }
+
+[dev-dependencies]
+tempfile = "3"
+nix = { version = "0.32", features = ["zerocopy"] }
+
+[[bench]]
+name = "shells"
+harness = false

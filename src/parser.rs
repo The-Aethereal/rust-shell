@@ -1,0 +1,320 @@
+//! Recursive-descent parser for the grammar
+//!
+//! ```text
+//! program  = { and_or ( ";" | "&" | newline ) }
+//! and_or   = pipeline { ( "&&" | "||" ) pipeline }
+//! pipeline = [ "!" ] command { "|" command }
+//! command  = { NAME=word | redirection } { word | redirection }
+//! ```
+
+use crate::ast::{AndOr, Command, Connector, Item, Part, Pipeline, Redir, RedirKind, Word};
+use crate::lexer::{SyntaxError, Tok, Token, is_name, lex};
+
+/// Words that begin compound commands in POSIX sh. Rejecting them gives a
+/// better message than "if: command not found".
+const RESERVED: [&str; 16] = [
+    "if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case", "esac", "{",
+    "}", "[[", "function",
+];
+
+pub fn parse(src: &[u8]) -> Result<Vec<Item>, SyntaxError> {
+    let toks = lex(src)?;
+    let mut p = Parser { src, toks, pos: 0 };
+    let mut items = Vec::new();
+    loop {
+        p.skip_newlines();
+        if p.peek().is_none() {
+            return Ok(items);
+        }
+        let list = p.and_or()?;
+        let background = match p.peek() {
+            Some(Tok::Op("&")) => true,
+            Some(Tok::Op(";" | "\n")) | None => false,
+            _ => return Err(p.unexpected()),
+        };
+        p.pos += 1;
+        items.push(Item { list, background });
+    }
+}
+
+struct Parser<'a> {
+    src: &'a [u8],
+    toks: Vec<Token>,
+    pos: usize,
+}
+
+impl Parser<'_> {
+    fn peek(&self) -> Option<&Tok> {
+        self.toks.get(self.pos).map(|t| &t.tok)
+    }
+
+    fn eat(&mut self, op: &str) -> bool {
+        let hit = matches!(self.peek(), Some(Tok::Op(o)) if *o == op);
+        self.pos += usize::from(hit);
+        hit
+    }
+
+    fn skip_newlines(&mut self) {
+        while self.eat("\n") {}
+    }
+
+    /// The source text of the tokens from `first` up to the current one.
+    fn text_since(&self, first: usize) -> String {
+        let (Some(a), Some(b)) = (self.toks.get(first), self.toks[..self.pos].last()) else {
+            return String::new();
+        };
+        String::from_utf8_lossy(&self.src[a.start..b.end]).into_owned()
+    }
+
+    fn unexpected(&self) -> SyntaxError {
+        match self.toks.get(self.pos) {
+            Some(Token {
+                tok: Tok::Op("\n"), ..
+            }) => SyntaxError::Invalid("unexpected end of line".into()),
+            Some(Token {
+                tok: Tok::Op("(" | ")"),
+                ..
+            }) => SyntaxError::Invalid("subshells and functions are not supported".into()),
+            Some(t) => SyntaxError::Invalid(format!(
+                "unexpected `{}`",
+                String::from_utf8_lossy(&self.src[t.start..t.end])
+            )),
+            None => SyntaxError::Incomplete("unexpected end of input".into()),
+        }
+    }
+
+    /// After `|`, `&&` or `||` the command may continue on the next line.
+    fn continue_after(&mut self, op: &str) -> Result<(), SyntaxError> {
+        self.skip_newlines();
+        if self.peek().is_none() {
+            let msg = format!("unexpected end of input after `{op}`");
+            return Err(SyntaxError::Incomplete(msg));
+        }
+        Ok(())
+    }
+
+    fn and_or(&mut self) -> Result<AndOr, SyntaxError> {
+        let start = self.pos;
+        let first = self.pipeline()?;
+        let mut rest = Vec::new();
+        loop {
+            let (op, connector) = if self.eat("&&") {
+                ("&&", Connector::And)
+            } else if self.eat("||") {
+                ("||", Connector::Or)
+            } else {
+                break;
+            };
+            self.continue_after(op)?;
+            rest.push((connector, self.pipeline()?));
+        }
+        let text = self.text_since(start);
+        Ok(AndOr { first, rest, text })
+    }
+
+    fn pipeline(&mut self) -> Result<Pipeline, SyntaxError> {
+        let negated = matches!(self.peek(), Some(Tok::Word(w)) if plain(w) == Some(b"!"));
+        self.pos += usize::from(negated);
+        let start = self.pos;
+        let mut commands = vec![self.command()?];
+        while self.eat("|") {
+            self.continue_after("|")?;
+            if matches!(self.peek(), Some(Tok::Word(w)) if plain(w) == Some(b"!")) {
+                return Err(self.unexpected()); // `!` applies to whole pipelines
+            }
+            commands.push(self.command()?);
+        }
+        let text = self.text_since(start);
+        Ok(Pipeline {
+            negated,
+            commands,
+            text,
+        })
+    }
+
+    fn command(&mut self) -> Result<Command, SyntaxError> {
+        let start = self.pos;
+        let mut cmd = Command::default();
+        loop {
+            match self.peek().cloned() {
+                Some(Tok::Word(w)) => {
+                    self.pos += 1;
+                    if cmd.words.is_empty() {
+                        let is_first = self.pos == start + 1;
+                        if let Some(assign) = as_assignment(&w) {
+                            cmd.assigns.push(assign);
+                            continue;
+                        }
+                        let name = plain(&w).filter(|_| is_first);
+                        if let Some(r) = RESERVED.iter().find(|r| name == Some(r.as_bytes())) {
+                            return Err(SyntaxError::Invalid(format!("`{r}` is not supported")));
+                        }
+                    }
+                    cmd.words.push(w);
+                }
+                Some(Tok::IoNumber(n)) => {
+                    self.pos += 1;
+                    let redir = self.redirection(Some(n))?;
+                    cmd.redirs.push(redir);
+                }
+                Some(Tok::Op("<" | ">" | ">>" | ">|" | "<&" | ">&")) => {
+                    let redir = self.redirection(None)?;
+                    cmd.redirs.push(redir);
+                }
+                _ => break,
+            }
+        }
+        if self.pos == start {
+            return Err(self.unexpected());
+        }
+        cmd.text = self.text_since(start);
+        Ok(cmd)
+    }
+
+    fn redirection(&mut self, fd: Option<i32>) -> Result<Redir, SyntaxError> {
+        let (default_fd, kind) = match self.peek() {
+            Some(Tok::Op("<")) => (0, RedirKind::Read),
+            Some(Tok::Op(">" | ">|")) => (1, RedirKind::Write),
+            Some(Tok::Op(">>")) => (1, RedirKind::Append),
+            Some(Tok::Op("<&")) => (0, RedirKind::Dup),
+            Some(Tok::Op(">&")) => (1, RedirKind::Dup),
+            _ => return Err(self.unexpected()),
+        };
+        self.pos += 1;
+        let Some(Tok::Word(target)) = self.peek().cloned() else {
+            // A file name cannot be on the next line, so this is never merely
+            // incomplete.
+            return Err(SyntaxError::Invalid(
+                "expected a file name after a redirection".into(),
+            ));
+        };
+        self.pos += 1;
+        Ok(Redir {
+            fd: fd.unwrap_or(default_fd),
+            kind,
+            target,
+        })
+    }
+}
+
+/// The text of a word that is one unquoted literal.
+fn plain(w: &Word) -> Option<&[u8]> {
+    match w.0.as_slice() {
+        [
+            Part::Lit {
+                text,
+                quoted: false,
+            },
+        ] => Some(text),
+        _ => None,
+    }
+}
+
+/// Splits `NAME=value`, where the name and `=` must be unquoted.
+fn as_assignment(w: &Word) -> Option<(Vec<u8>, Word)> {
+    let Some(Part::Lit {
+        text,
+        quoted: false,
+    }) = w.0.first()
+    else {
+        return None;
+    };
+    let eq = text.iter().position(|&c| c == b'=')?;
+    if !is_name(&text[..eq]) {
+        return None;
+    }
+    let mut value = w.0.clone();
+    value[0] = Part::Lit {
+        text: text[eq + 1..].to_vec(),
+        quoted: false,
+    };
+    Some((text[..eq].to_vec(), Word(value)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn one(src: &str) -> AndOr {
+        let mut items = parse(src.as_bytes()).unwrap();
+        assert_eq!(items.len(), 1, "{src}");
+        items.remove(0).list
+    }
+
+    #[test]
+    fn pipelines_keep_their_source_text() {
+        let p = one("ls  -l | wc >out ;").first;
+        assert_eq!(p.text, "ls  -l | wc >out");
+        assert_eq!(p.commands[0].text, "ls  -l");
+        assert_eq!(p.commands[1].text, "wc >out");
+    }
+
+    #[test]
+    fn and_or_lists_are_flat_and_ordered() {
+        let l = one("a && b || c");
+        let ops: Vec<Connector> = l.rest.iter().map(|(c, _)| *c).collect();
+        assert_eq!(ops, [Connector::And, Connector::Or]);
+    }
+
+    #[test]
+    fn terminators() {
+        let items = parse(b"a & b; c\nd").unwrap();
+        let bg: Vec<bool> = items.iter().map(|i| i.background).collect();
+        assert_eq!(bg, [true, false, false, false]);
+    }
+
+    #[test]
+    fn redirections_can_go_anywhere() {
+        let c = one(">out x=1 cmd 2>&1 arg <in").first.commands.remove(0);
+        assert_eq!(c.words.len(), 2);
+        assert_eq!(c.assigns.len(), 1);
+        let kinds: Vec<_> = c.redirs.iter().map(|r| (r.fd, r.kind)).collect();
+        assert_eq!(
+            kinds,
+            [
+                (1, RedirKind::Write),
+                (2, RedirKind::Dup),
+                (0, RedirKind::Read)
+            ]
+        );
+    }
+
+    #[test]
+    fn assignments_need_an_unquoted_name_before_any_word() {
+        assert_eq!(one("a=1 b=2").first.commands[0].assigns.len(), 2);
+        assert_eq!(one("echo a=1").first.commands[0].assigns.len(), 0);
+        assert_eq!(one("'a'=1").first.commands[0].assigns.len(), 0);
+        assert_eq!(one("1a=1").first.commands[0].assigns.len(), 0);
+    }
+
+    #[test]
+    fn errors() {
+        for src in [
+            "| ls",
+            "ls | | head",
+            "a ;; b",
+            "&& a",
+            "a && ; b",
+            "a >",
+            "a > | b",
+            "a >\nb",
+            "; a",
+            "if true",
+            "(a)",
+            "a | ! b",
+            "f() a",
+        ] {
+            assert!(
+                matches!(parse(src.as_bytes()), Err(SyntaxError::Invalid(_))),
+                "{src}: {:?}",
+                parse(src.as_bytes())
+            );
+        }
+        for src in ["ls |", "ls |\n", "a &&", "a ||\n\n", "!"] {
+            assert!(
+                matches!(parse(src.as_bytes()), Err(SyntaxError::Incomplete(_))),
+                "{src}"
+            );
+        }
+    }
+}
