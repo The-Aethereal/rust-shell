@@ -71,6 +71,10 @@ impl Parser<'_> {
             Some(Token {
                 tok: Tok::Op("\n"), ..
             }) => SyntaxError::Invalid("unexpected end of line".into()),
+            Some(Token {
+                tok: Tok::Op("(" | ")"),
+                ..
+            }) => SyntaxError::Invalid("subshells and functions are not supported".into()),
             Some(t) => SyntaxError::Invalid(format!(
                 "unexpected `{}`",
                 String::from_utf8_lossy(&self.src[t.start..t.end])
@@ -115,6 +119,9 @@ impl Parser<'_> {
         let mut commands = vec![self.command()?];
         while self.eat("|") {
             self.continue_after("|")?;
+            if matches!(self.peek(), Some(Tok::Word(w)) if plain(w) == Some(b"!")) {
+                return Err(self.unexpected()); // `!` applies to whole pipelines
+            }
             commands.push(self.command()?);
         }
         let text = self.text_since(start);
@@ -133,11 +140,13 @@ impl Parser<'_> {
                 Some(Tok::Word(w)) => {
                     self.pos += 1;
                     if cmd.words.is_empty() {
+                        let is_first = self.pos == start + 1;
                         if let Some(assign) = as_assignment(&w) {
                             cmd.assigns.push(assign);
                             continue;
                         }
-                        if let Some(r) = RESERVED.iter().find(|r| plain(&w) == Some(r.as_bytes())) {
+                        let name = plain(&w).filter(|_| is_first);
+                        if let Some(r) = RESERVED.iter().find(|r| name == Some(r.as_bytes())) {
                             return Err(SyntaxError::Invalid(format!("`{r}` is not supported")));
                         }
                     }
@@ -291,6 +300,9 @@ mod tests {
             "a >\nb",
             "; a",
             "if true",
+            "(a)",
+            "a | ! b",
+            "f() a",
         ] {
             assert!(
                 matches!(parse(src.as_bytes()), Err(SyntaxError::Invalid(_))),

@@ -8,7 +8,8 @@ use std::os::unix::ffi::OsStringExt;
 
 #[derive(Clone)]
 pub struct Var {
-    value: Bytes,
+    /// `None` after `export x` for a name that has no value yet.
+    value: Option<Bytes>,
     exported: bool,
 }
 
@@ -31,7 +32,7 @@ impl Env {
     pub fn from_process(args: Vec<Bytes>) -> Env {
         let vars = std::env::vars_os()
             .map(|(k, v)| {
-                let value = v.into_vec();
+                let value = Some(v.into_vec());
                 let exported = true;
                 (k.into_vec(), Var { value, exported })
             })
@@ -46,19 +47,19 @@ impl Env {
     }
 
     pub fn get(&self, name: &[u8]) -> Option<&[u8]> {
-        Some(&self.vars.get(name)?.value)
+        self.vars.get(name)?.value.as_deref()
     }
 
     /// Assigns a variable, keeping its exported flag.
     pub fn set(&mut self, name: &[u8], value: Bytes) {
         let exported = self.vars.get(name).is_some_and(|v| v.exported);
+        let value = Some(value);
         self.vars.insert(name.to_vec(), Var { value, exported });
     }
 
     pub fn export(&mut self, name: &[u8]) {
-        // Exporting an unset name creates it with an empty value.
         let var = self.vars.entry(name.to_vec()).or_insert(Var {
-            value: Bytes::new(),
+            value: None,
             exported: true,
         });
         var.exported = true;
@@ -80,17 +81,16 @@ impl Env {
         };
     }
 
-    pub fn exported(&self) -> impl Iterator<Item = (&[u8], &[u8])> {
-        self.vars.iter().filter_map(|(name, var)| {
-            var.exported
-                .then_some((name.as_slice(), var.value.as_slice()))
-        })
+    /// Exported names and their values, if they have any.
+    pub fn exported(&self) -> impl Iterator<Item = (&[u8], Option<&[u8]>)> {
+        let exported = self.vars.iter().filter(|(_, var)| var.exported);
+        exported.map(|(name, var)| (name.as_slice(), var.value.as_deref()))
     }
 
     /// The environment block for `execve`.
     pub fn envp(&self) -> Vec<CString> {
         self.exported()
-            .filter_map(|(k, v)| CString::new([k, b"=", v].concat()).ok())
+            .filter_map(|(k, v)| CString::new([k, b"=", v?].concat()).ok())
             .collect()
     }
 }

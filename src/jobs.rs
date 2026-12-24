@@ -109,6 +109,8 @@ pub struct Job {
     /// Terminal settings to give back when a stopped job continues.
     pub modes: Option<Termios>,
     pub recording: Option<Rc<RefCell<Recording>>>,
+    /// The process that carries the data between the stages.
+    pub relay: Option<Pid>,
     /// The state changed and the user has not been told.
     pub news: bool,
     /// Orders jobs for `%+` and `%-`.
@@ -124,6 +126,7 @@ impl Job {
             procs,
             modes: None,
             recording: None,
+            relay: None,
             news: false,
             recency: 0,
         }
@@ -149,7 +152,11 @@ impl Job {
         if let Some(rec) = &self.recording {
             rec.borrow_mut().update(index, proc);
         }
-        self.news |= self.state() != before;
+        let after = self.state();
+        if let Some(rec) = &self.recording {
+            rec.borrow().set_paused(matches!(after, State::Stopped(_)));
+        }
+        self.news |= after != before;
     }
 
     /// Marks stopped processes as running, after sending SIGCONT.
@@ -166,18 +173,20 @@ impl Job {
 #[derive(Default)]
 pub struct Jobs {
     pub list: Vec<Job>,
+    /// Relays that did not end normally.
+    failed_relays: Vec<Pid>,
     clock: u64,
 }
 
 impl Jobs {
     /// Adds a job under the lowest free number and returns that number.
     pub fn add(&mut self, mut job: Job) -> usize {
-        let id = (1..)
-            .find(|id| self.list.iter().all(|j| j.id != *id))
-            .unwrap_or(1);
+        // The list is sorted by number, so the first gap is where they differ.
+        let gap = self.list.iter().zip(1..).position(|(j, id)| j.id != id);
+        let index = gap.unwrap_or(self.list.len());
+        let id = index + 1;
         job.id = id;
-        self.list.push(job);
-        self.list.sort_by_key(|j| j.id);
+        self.list.insert(index, job);
         self.touch(id);
         id
     }
@@ -258,14 +267,26 @@ impl Jobs {
             return Ok(false);
         };
         let state = State::from_wait_status(change.status);
-        // An unknown pid is a relay process, which only needs to be reaped.
         for job in &mut self.list {
-            if let Some(i) = job.procs.iter().position(|p| p.pid == change.pid) {
+            // A finished process does not count: its pid may have been reused.
+            let alive = |p: &Proc| p.pid == change.pid && !p.state.is_done();
+            if let Some(i) = job.procs.iter().position(alive) {
                 job.update(i, state, change.cpu, !block);
-                break;
+                return Ok(true);
             }
         }
+        // Not a stage, so it is a relay.
+        if state.is_done() && state != State::Exited(0) {
+            self.failed_relays.push(change.pid);
+        }
         Ok(true)
+    }
+
+    /// Collects a relay that has ended. Returns whether it failed.
+    pub fn reap_relay(&mut self, pid: Pid) -> bool {
+        while self.collect(false, true) == Ok(true) {}
+        let failed = self.failed_relays.iter().position(|p| *p == pid);
+        failed.map(|i| self.failed_relays.swap_remove(i)).is_some()
     }
 
     /// Drops finished jobs once the user has been told about them.

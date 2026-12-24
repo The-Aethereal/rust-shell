@@ -10,7 +10,9 @@
 
 use nix::errno::Errno;
 use nix::fcntl::{FcntlArg, FdFlag, OFlag, fcntl};
-use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction};
+use nix::sys::signal::{
+    SaFlags, SigAction, SigHandler, SigSet, SigmaskHow, Signal, sigaction, sigprocmask,
+};
 use nix::sys::wait::WaitPidFlag;
 use nix::unistd::{ForkResult, Pid};
 use std::fs::File;
@@ -38,8 +40,8 @@ pub fn exit_now(status: i32) -> ! {
 /// shell's own, which are all close-on-exec.
 pub fn user_fd(fd: RawFd) -> Option<BorrowedFd<'static>> {
     // SAFETY: if the number is not open, `fcntl` fails with EBADF and the borrow
-    // is dropped. The shell never closes an inherited descriptor, so one that
-    // is open stays open.
+    // is dropped. Inherited descriptors are only closed in a child that is
+    // setting up its redirections, and no borrow is alive at that point.
     let fd = unsafe { BorrowedFd::borrow_raw(fd) };
     let flags = fcntl(fd, FcntlArg::F_GETFD).ok()?;
     let internal = FdFlag::from_bits_truncate(flags).contains(FdFlag::FD_CLOEXEC);
@@ -53,9 +55,10 @@ pub fn dup_onto(fd: impl AsFd, target: RawFd) -> nix::Result<()> {
         // dup2 would do nothing here and leave close-on-exec set.
         return fcntl(fd, FcntlArg::F_SETFD(FdFlag::empty())).map(drop);
     }
-    // SAFETY: `fd` is open. `target` is a descriptor number chosen by the user
-    // (0-9) and never one owned by an `OwnedFd` still in use, because the shell
-    // calls this only in a child that is about to run its command.
+    // SAFETY: `fd` is open. `target` is 0-9, and this is only called in forked
+    // children. There, every `OwnedFd` still in use is numbered 10 or above
+    // (see `internal_dup`) or is one of the stage's pipe ends, which are dropped
+    // before any redirection is applied. So no owned descriptor is replaced.
     Errno::result(unsafe { libc::dup2(fd.as_raw_fd(), target) }).map(drop)
 }
 
@@ -174,6 +177,15 @@ pub fn wait_any(flags: WaitPidFlag) -> nix::Result<Option<Change>> {
     }))
 }
 
+/// Describes an error the way other programs do.
+pub fn reason(e: Errno) -> String {
+    let text = std::io::Error::from(e).to_string();
+    match text.split_once(" (os error") {
+        Some((text, _)) => text.to_string(),
+        None => text,
+    }
+}
+
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn on_sigint(_: libc::c_int) {
@@ -181,15 +193,23 @@ extern "C" fn on_sigint(_: libc::c_int) {
     INTERRUPTED.store(true, Ordering::Relaxed);
 }
 
-/// Whether Ctrl-C was pressed since the last call.
-pub fn take_interrupt() -> bool {
-    INTERRUPTED.swap(false, Ordering::Relaxed)
+extern "C" fn on_sigchld(_: libc::c_int) {}
+
+/// Whether Ctrl-C was pressed since the current command line started.
+pub fn interrupted() -> bool {
+    INTERRUPTED.load(Ordering::Relaxed)
 }
 
-/// Signals an interactive shell must survive but its children must not ignore.
-const JOB_SIGNALS: [Signal; 5] = [
+pub fn set_interrupted(value: bool) {
+    INTERRUPTED.store(value, Ordering::Relaxed);
+}
+
+/// Signals that an interactive shell must survive, and that its children must
+/// receive normally.
+const SHELL_SIGNALS: [Signal; 6] = [
     Signal::SIGINT,
     Signal::SIGQUIT,
+    Signal::SIGTERM,
     Signal::SIGTSTP,
     Signal::SIGTTIN,
     Signal::SIGTTOU,
@@ -198,7 +218,7 @@ const JOB_SIGNALS: [Signal; 5] = [
 fn set_handler(signal: Signal, handler: SigHandler) {
     // No SA_RESTART: a blocked system call must return EINTR on Ctrl-C.
     let action = SigAction::new(handler, SaFlags::empty(), SigSet::empty());
-    // SAFETY: the only handler ever installed is `on_sigint`, which is
+    // SAFETY: the only handlers ever installed are the two above, which are
     // async-signal-safe. Failure is impossible for these signal numbers.
     let _ = unsafe { sigaction(signal, &action) };
 }
@@ -207,19 +227,72 @@ pub fn ignore(signal: Signal) {
     set_handler(signal, SigHandler::SigIgn);
 }
 
+pub fn set_default(signal: Signal) {
+    set_handler(signal, SigHandler::SigDfl);
+}
+
 pub fn install_shell_signals() {
-    JOB_SIGNALS.into_iter().for_each(ignore);
+    SHELL_SIGNALS.into_iter().for_each(ignore);
     set_handler(Signal::SIGINT, SigHandler::Handler(on_sigint));
 }
 
 /// Gives a child the default signal behaviour. Ignored signals survive `exec`,
 /// so this must happen before it. SIGPIPE is included because the Rust runtime
 /// ignores it at startup.
-pub fn reset_signals(job_control: bool) {
-    set_handler(Signal::SIGPIPE, SigHandler::SigDfl);
-    if job_control {
-        for signal in JOB_SIGNALS {
-            set_handler(signal, SigHandler::SigDfl);
-        }
+pub fn reset_signals(interactive: bool) {
+    set_default(Signal::SIGPIPE);
+    if interactive {
+        SHELL_SIGNALS.into_iter().for_each(set_default);
+    }
+}
+
+/// Blocks a set of signals until dropped. A blocked signal is not lost: it is
+/// delivered when the old mask returns.
+pub struct Blocked(SigSet);
+
+impl Blocked {
+    fn new(signals: &SigSet) -> Blocked {
+        let mut old = SigSet::empty();
+        let _ = sigprocmask(SigmaskHow::SIG_BLOCK, Some(signals), Some(&mut old));
+        Blocked(old)
+    }
+
+    /// Held across `fork`. A new child owns the terminal for a moment before it
+    /// has replaced the shell's signal handlers, and a Ctrl-C in that moment
+    /// would otherwise be swallowed by the shell's handler.
+    pub fn around_fork() -> Blocked {
+        Blocked::new(&SHELL_SIGNALS.into_iter().collect())
+    }
+}
+
+impl Drop for Blocked {
+    fn drop(&mut self) {
+        let _ = sigprocmask(SigmaskHow::SIG_SETMASK, Some(&self.0), None);
+    }
+}
+
+/// Lets the `wait` builtin sleep until a child changes state or Ctrl-C is
+/// pressed. Calling `wait4` directly would have a race: a SIGINT that arrives
+/// just before the call sets the flag, and then the call blocks anyway. Here
+/// both signals stay blocked except inside `sigsuspend`, which unblocks them
+/// and sleeps in one atomic step.
+pub struct ChildWatch(Blocked);
+
+impl ChildWatch {
+    pub fn new() -> ChildWatch {
+        // An ignored or default SIGCHLD would not end `sigsuspend`.
+        set_handler(Signal::SIGCHLD, SigHandler::Handler(on_sigchld));
+        let signals = [Signal::SIGCHLD, Signal::SIGINT].into_iter().collect();
+        ChildWatch(Blocked::new(&signals))
+    }
+
+    pub fn sleep(&self) {
+        let _ = self.0.0.suspend(); // always returns EINTR
+    }
+}
+
+impl Drop for ChildWatch {
+    fn drop(&mut self) {
+        set_default(Signal::SIGCHLD);
     }
 }

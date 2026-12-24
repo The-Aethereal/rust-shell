@@ -125,6 +125,11 @@ fn bracket(pattern: &[QByte], c: u8) -> Option<(usize, bool)> {
         if lo == b']' && !quoted && i > first {
             return Some((i + 1, hit != negated));
         }
+        if let Some((name, len)) = class(&pattern[i..]) {
+            hit |= in_class(&name, c);
+            i += len;
+            continue;
+        }
         match (pattern.get(i + 1), pattern.get(i + 2)) {
             (Some((b'-', false)), Some(&(hi, q))) if hi != b']' || q => {
                 hit |= (lo..=hi).contains(&c);
@@ -135,6 +140,32 @@ fn bracket(pattern: &[QByte], c: u8) -> Option<(usize, bool)> {
                 i += 1;
             }
         }
+    }
+}
+
+/// Recognises `[:name:]` inside a bracket. Returns the name and its length.
+fn class(pattern: &[QByte]) -> Option<(Bytes, usize)> {
+    let text = strip(pattern);
+    let rest = text.strip_prefix(b"[:")?;
+    let len = rest.windows(2).position(|w| w == b":]")?;
+    Some((rest[..len].to_vec(), len + 4))
+}
+
+fn in_class(name: &[u8], c: u8) -> bool {
+    match name {
+        b"alpha" => c.is_ascii_alphabetic(),
+        b"digit" => c.is_ascii_digit(),
+        b"alnum" => c.is_ascii_alphanumeric(),
+        b"upper" => c.is_ascii_uppercase(),
+        b"lower" => c.is_ascii_lowercase(),
+        b"space" => c.is_ascii_whitespace() || c == 0x0b,
+        b"blank" => c == b' ' || c == b'\t',
+        b"punct" => c.is_ascii_punctuation(),
+        b"xdigit" => c.is_ascii_hexdigit(),
+        b"cntrl" => c.is_ascii_control(),
+        b"print" => c == b' ' || c.is_ascii_graphic(),
+        b"graph" => c.is_ascii_graphic(),
+        _ => false,
     }
 }
 
@@ -161,6 +192,8 @@ mod tests {
         assert!(m("[]a]", "]"));
         assert!(m("[a", "[a"));
         assert!(m("[a-]", "-"));
+        assert!(m("[[:digit:]x]", "7") && m("[[:digit:]x]", "x"));
+        assert!(!m("[![:alpha:]]", "q"));
     }
 
     #[test]

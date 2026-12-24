@@ -55,21 +55,22 @@ pub fn lex(src: &[u8]) -> Result<Vec<Token>, SyntaxError> {
     let mut lx = Lexer { src, pos: 0 };
     let mut out = Vec::new();
     loop {
-        lx.skip_blanks()?;
+        lx.skip_blanks();
         let start = lx.pos;
-        let Some(c) = lx.peek() else { return Ok(out) };
-        let tok = if let Some(op) = OPERATORS.iter().find(|op| lx.at(op.as_bytes())) {
-            lx.pos += op.len();
-            match *op {
+        let Some(c) = lx.peek() else {
+            if src.ends_with(b"\\\n") && !src.ends_with(b"\\\\\n") {
+                return incomplete("unexpected end of input after `\\`");
+            }
+            return Ok(out);
+        };
+        let tok = if let Some(op) = lx.operator() {
+            match op {
                 "<<" => return invalid("here-documents (`<<`) are not supported"),
                 "<>" => return invalid("`<>` is not supported"),
-                "(" | ")" => return invalid("subshells and functions are not supported"),
-                ";;" => return invalid("unexpected `;;`"),
                 op => Tok::Op(op),
             }
-        } else if c.is_ascii_digit() && matches!(lx.src.get(lx.pos + 1), Some(b'<' | b'>')) {
-            lx.pos += 1;
-            Tok::IoNumber(i32::from(c - b'0'))
+        } else if let Some(n) = lx.io_number(c) {
+            Tok::IoNumber(n)
         } else {
             Tok::Word(lx.word()?)
         };
@@ -87,44 +88,62 @@ struct Lexer<'a> {
 }
 
 impl Lexer<'_> {
-    fn peek(&self) -> Option<u8> {
+    /// The current character. An escaped newline joins two lines, anywhere but
+    /// in single quotes, and is skipped here so that no caller ever sees it.
+    fn peek(&mut self) -> Option<u8> {
+        while self.src[self.pos..].starts_with(b"\\\n") {
+            self.pos += 2;
+        }
         self.src.get(self.pos).copied()
     }
 
-    fn next(&mut self) -> Option<u8> {
-        let c = self.peek()?;
-        self.pos += 1;
-        Some(c)
+    fn eat_while(&mut self, pred: impl Fn(u8) -> bool) -> Bytes {
+        let mut out = Bytes::new();
+        while let Some(c) = self.peek().filter(|&c| pred(c)) {
+            out.push(c);
+            self.pos += 1;
+        }
+        out
     }
 
-    fn at(&self, s: &[u8]) -> bool {
-        self.src[self.pos..].starts_with(s)
-    }
-
-    /// Skips blanks, comments and escaped newlines between tokens.
-    fn skip_blanks(&mut self) -> Result<(), SyntaxError> {
-        loop {
-            match self.peek() {
-                Some(b' ' | b'\t') => self.pos += 1,
-                Some(b'#') => {
-                    while self.peek().is_some_and(|c| c != b'\n') {
-                        self.pos += 1;
-                    }
-                }
-                Some(b'\\') if self.at(b"\\\n") => {
-                    self.pos += 2;
-                    self.line_continues()?;
-                }
-                _ => return Ok(()),
+    /// Takes the operator at the current position, if there is one.
+    fn operator(&mut self) -> Option<&'static str> {
+        let start = self.pos;
+        for op in OPERATORS {
+            let hit = op.bytes().all(|c| {
+                let same = self.peek() == Some(c);
+                self.pos += usize::from(same);
+                same
+            });
+            if hit {
+                return Some(op);
             }
+            self.pos = start;
         }
+        None
     }
 
-    fn line_continues(&self) -> Result<(), SyntaxError> {
-        if self.pos == self.src.len() {
-            return incomplete("unexpected end of input after `\\`");
+    /// Takes a digit that is directly followed by `<` or `>`.
+    fn io_number(&mut self, c: u8) -> Option<i32> {
+        let start = self.pos;
+        if c.is_ascii_digit() {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'<' | b'>')) {
+                return Some(i32::from(c - b'0'));
+            }
+            self.pos = start;
         }
-        Ok(())
+        None
+    }
+
+    /// Skips blanks and comments between tokens.
+    fn skip_blanks(&mut self) {
+        self.eat_while(|c| c == b' ' || c == b'\t');
+        if self.peek() == Some(b'#') {
+            // Not through `peek`: a backslash does not continue a comment.
+            let rest = &self.src[self.pos..];
+            self.pos += rest.iter().take_while(|&&c| c != b'\n').count();
+        }
     }
 
     fn word(&mut self) -> Result<Word, SyntaxError> {
@@ -147,11 +166,10 @@ impl Lexer<'_> {
                 }
                 b'\\' => {
                     self.pos += 1;
-                    match self.next() {
-                        Some(b'\n') => self.line_continues()?,
-                        Some(c) => w.lit(&[c], true),
-                        None => w.lit(b"\\", true),
-                    }
+                    // The very next byte, which cannot be a newline.
+                    let c = self.src.get(self.pos).copied();
+                    self.pos += usize::from(c.is_some());
+                    w.lit(&[c.unwrap_or(b'\\')], true);
                 }
                 b'$' => self.dollar(&mut w, false)?,
                 b'`' => return invalid("command substitution is not supported"),
@@ -165,22 +183,24 @@ impl Lexer<'_> {
     }
 
     fn double_quoted(&mut self, w: &mut WordBuilder) -> Result<(), SyntaxError> {
-        w.lit(b"", true); // `""` is an empty argument, not a missing one
+        let parts = w.0.len();
         loop {
             match self.peek() {
                 None => return incomplete("unclosed double quote"),
                 Some(b'"') => {
                     self.pos += 1;
+                    if w.0.len() == parts {
+                        w.lit(b"", true); // `""` is an empty argument, not none
+                    }
                     return Ok(());
                 }
                 Some(b'\\') => {
                     self.pos += 1;
-                    match self.peek() {
+                    match self.src.get(self.pos).copied() {
                         Some(c @ (b'$' | b'`' | b'"' | b'\\')) => {
                             self.pos += 1;
                             w.lit(&[c], true);
                         }
-                        Some(b'\n') => self.pos += 1,
                         // Before any other character the backslash is literal.
                         _ => w.lit(b"\\", true),
                     }
@@ -202,28 +222,22 @@ impl Lexer<'_> {
             Some(b'(') => return invalid("command substitution and arithmetic are not supported"),
             Some(b'{') => {
                 self.pos += 1;
-                let rest = &self.src[self.pos..];
-                let Some(len) = rest.iter().position(|&c| c == b'}') else {
+                let body = self.eat_while(|c| c != b'}');
+                if self.peek().is_none() {
                     return incomplete("unclosed `${`");
-                };
-                let body = &rest[..len];
-                self.pos += len + 1;
-                match braced_param(body) {
+                }
+                self.pos += 1;
+                match braced_param(&body) {
                     Some(p) => p,
                     None => {
                         return invalid(format!(
                             "`${{{}}}`: only `${{name}}` is supported",
-                            String::from_utf8_lossy(body)
+                            String::from_utf8_lossy(&body)
                         ));
                     }
                 }
             }
-            Some(c) if is_name_start(c) => {
-                let rest = &self.src[self.pos..];
-                let len = rest.iter().take_while(|&&c| is_name_char(c)).count();
-                self.pos += len;
-                Param::Var(rest[..len].to_vec())
-            }
+            Some(c) if is_name_start(c) => Param::Var(self.eat_while(is_name_char)),
             Some(c) => match special_param(c) {
                 Some(p) => {
                     self.pos += 1;
@@ -365,7 +379,7 @@ mod tests {
         };
         assert_eq!(word("$a-${b}c")[0], var("a", false));
         assert_eq!(word("$a-${b}c")[2], var("b", false));
-        assert_eq!(word("\"$a\"")[1], var("a", true));
+        assert_eq!(word("\"$a\""), vec![var("a", true)]);
         assert_eq!(word("$"), vec![lit("$", false)]);
         assert_eq!(word("a$%"), vec![lit("a$%", false)]);
     }
@@ -375,6 +389,9 @@ mod tests {
         assert_eq!(toks("a # b | c").len(), 1);
         assert_eq!(word("a#b"), vec![lit("a#b", false)]);
         assert_eq!(word("a\\\nb"), vec![lit("ab", false)]);
+        assert_eq!(word("'a\\\nb'"), vec![lit("a\\\nb", true)]);
+        assert_eq!(toks("a &\\\n& b 2\\\n> c"), toks("a && b 2> c"));
+        assert_eq!(word("$a\\\nb${c\\\n}"), word("$ab${c}"));
     }
 
     #[test]
@@ -385,7 +402,7 @@ mod tests {
                 "{src}"
             );
         }
-        for src in ["a << b", "$(ls)", "`ls`", "(a)", "${a:-b}", "a\0b"] {
+        for src in ["a << b", "$(ls)", "`ls`", "${a:-b}", "a\0b"] {
             assert!(
                 matches!(lex(src.as_bytes()), Err(SyntaxError::Invalid(_))),
                 "{src}"

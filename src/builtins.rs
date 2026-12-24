@@ -9,7 +9,7 @@ use crate::redirect::Fds;
 use crate::sys;
 use nix::errno::Errno;
 use std::ffi::OsStr;
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::FileExt;
 
 type Builtin = fn(&mut Shell, &[Bytes], &Fds) -> i32;
@@ -61,7 +61,7 @@ fn print(io: &Fds, name: &str, data: impl AsRef<[u8]>) -> i32 {
         Ok(()) => 0,
         Err(Errno::EINTR) => 128 + libc::SIGINT,
         Err(e) => {
-            io.error(&format!("{name}: write error: {}", e.desc()));
+            io.error(&format!("{name}: write error: {}", sys::reason(e)));
             1
         }
     }
@@ -120,7 +120,21 @@ fn type_(sh: &mut Shell, args: &[Bytes], io: &Fds) -> i32 {
     status
 }
 
+/// Splits off a leading `-P` (physical path) or `-L` (logical, the default).
+fn path_mode(args: &[Bytes]) -> (bool, &[Bytes]) {
+    let (physical, rest) = match args {
+        [flag, rest @ ..] if flag == b"-P" => (true, rest),
+        [flag, rest @ ..] if flag == b"-L" => (false, rest),
+        _ => (false, args),
+    };
+    match rest {
+        [end, rest @ ..] if end == b"--" => (physical, rest),
+        _ => (physical, rest),
+    }
+}
+
 fn cd(sh: &mut Shell, args: &[Bytes], io: &Fds) -> i32 {
+    let (physical, args) = path_mode(args);
     let var = |name: &str| match sh.env.get(name.as_bytes()) {
         Some(v) if !v.is_empty() => Ok(v.to_vec()),
         _ => Err(format!("cd: {name} not set")),
@@ -139,12 +153,21 @@ fn cd(sh: &mut Shell, args: &[Bytes], io: &Fds) -> i32 {
     // POSIX's default is the logical path: `cd link; cd ..` returns to where
     // `link` is, not to the parent of what it points to.
     let old = sh.cwd();
-    let new = normalize(&old, &target);
-    if let Err(e) = std::env::set_current_dir(OsStr::from_bytes(&new)) {
-        let e = Errno::from_raw(e.raw_os_error().unwrap_or(0));
-        return fail(io, &format!("cd: {}: {}", text(&target), e.desc()));
-    }
-    sh.env.set(b"OLDPWD", old);
+    let logical = match &old {
+        Some(cwd) if !physical => normalize(cwd, &target).map(Some),
+        _ => Ok(None), // as if relative to a directory without a name
+    };
+    let moved = logical.and_then(|logical| {
+        let path = logical.as_ref().unwrap_or(&target);
+        nix::unistd::chdir(OsStr::from_bytes(path))?;
+        Ok(logical)
+    });
+    let new = match moved {
+        Ok(Some(path)) => path,
+        Ok(None) => physical_cwd().unwrap_or_else(|| target.clone()),
+        Err(e) => return fail(io, &format!("cd: {}: {}", text(&target), sys::reason(e))),
+    };
+    sh.env.set(b"OLDPWD", old.unwrap_or_default());
     sh.env.set(b"PWD", new.clone());
     if dash {
         return print(io, "cd", [new.as_slice(), b"\n"].concat());
@@ -153,36 +176,56 @@ fn cd(sh: &mut Shell, args: &[Bytes], io: &Fds) -> i32 {
 }
 
 /// Joins a path to the current directory and resolves `.` and `..` textually.
-fn normalize(cwd: &[u8], path: &[u8]) -> Bytes {
+/// As POSIX asks, what comes before a `..` must be a directory.
+fn normalize(cwd: &[u8], path: &[u8]) -> Result<Bytes, Errno> {
     let full = if path.first() == Some(&b'/') {
         path.to_vec()
     } else {
         [cwd, b"/", path].concat()
     };
+    let join = |parts: &[&[u8]]| [b"/".as_slice(), &parts.join(&b'/')].concat();
     let mut parts: Vec<&[u8]> = Vec::new();
     for part in full.split(|&c| c == b'/') {
         match part {
             b"" | b"." => {}
             b".." => {
+                let meta = nix::sys::stat::stat(OsStr::from_bytes(&join(&parts)))?;
+                if meta.st_mode & libc::S_IFMT != libc::S_IFDIR {
+                    return Err(Errno::ENOTDIR);
+                }
                 parts.pop();
             }
             _ => parts.push(part),
         }
     }
-    [b"/".as_slice(), &parts.join(&b'/')].concat()
+    Ok(join(&parts))
 }
 
-fn pwd(sh: &mut Shell, _: &[Bytes], io: &Fds) -> i32 {
-    print(io, "pwd", [sh.cwd().as_slice(), b"\n"].concat())
+/// The working directory without symbolic links, or `None` if it was deleted.
+pub fn physical_cwd() -> Option<Bytes> {
+    let dir = std::env::current_dir().ok()?;
+    Some(dir.into_os_string().into_vec())
+}
+
+fn pwd(sh: &mut Shell, args: &[Bytes], io: &Fds) -> i32 {
+    let (physical, _) = path_mode(args);
+    match if physical { physical_cwd() } else { sh.cwd() } {
+        Some(dir) => print(io, "pwd", [dir.as_slice(), b"\n"].concat()),
+        None => fail(io, "pwd: the current directory no longer exists"),
+    }
 }
 
 fn export(sh: &mut Shell, args: &[Bytes], io: &Fds) -> i32 {
     if args.is_empty() || args == [b"-p"] {
         let mut out = Bytes::new();
         for (name, value) in sh.env.exported() {
-            // Quoted so that the output can be read back by a shell.
-            let quoted = text(value).replace('\'', r"'\''");
-            out.extend(format!("export {}='{quoted}'\n", text(name)).bytes());
+            out.extend([b"export ", name].concat());
+            if let Some(value) = value {
+                // Quoted so that a shell can read the output back.
+                let quoted = value.split(|&c| c == b'\'').collect::<Vec<_>>();
+                out.extend([b"='", quoted.join(br"'\''".as_slice()).as_slice(), b"'"].concat());
+            }
+            out.push(b'\n');
         }
         return print(io, "export", out);
     }
@@ -203,7 +246,8 @@ fn export(sh: &mut Shell, args: &[Bytes], io: &Fds) -> i32 {
 
 fn unset(sh: &mut Shell, args: &[Bytes], io: &Fds) -> i32 {
     let mut status = 0;
-    for name in args {
+    let flags = args.iter().take_while(|a| *a == b"-v" || *a == b"--");
+    for name in &args[flags.count()..] {
         if crate::lexer::is_name(name) {
             sh.env.unset(name);
         } else {
@@ -287,7 +331,9 @@ fn wait(sh: &mut Shell, args: &[Bytes], io: &Fds) -> i32 {
             sh.jobs.find(Some(&arg)).ok()
         } else {
             let has_pid = |p: &crate::jobs::Proc| p.pid.to_string() == *arg;
-            let job = sh.jobs.list.iter().find(|j| j.procs.iter().any(has_pid));
+            // The newest match: an older job's pid may have been reused.
+            let mut jobs = sh.jobs.list.iter().rev();
+            let job = jobs.find(|j| j.procs.iter().any(has_pid));
             job.map(|j| j.id)
         };
         status = match id.map(|id| wait_job(sh, id)) {
@@ -303,21 +349,27 @@ fn wait(sh: &mut Shell, args: &[Bytes], io: &Fds) -> i32 {
 }
 
 fn wait_job(sh: &mut Shell, id: usize) -> Result<State, Errno> {
+    let watch = sys::ChildWatch::new();
     loop {
         let Some(job) = sh.jobs.get(id) else {
             return Ok(State::Exited(127));
         };
         let state = job.state();
         if state != State::Running {
-            if state.is_done() {
-                sh.jobs.remove(id);
+            if state.is_done()
+                && let Some(job) = sh.jobs.remove(id)
+                && sh.final_status(&job, state) != state.code()
+            {
+                return Ok(State::Exited(1));
             }
             return Ok(state);
         }
-        match sh.jobs.collect(true, sh.term.is_some()) {
-            Ok(_) => {}
-            Err(Errno::EINTR) if !sys::take_interrupt() => {}
-            Err(Errno::EINTR) => return Err(Errno::EINTR),
+        if sh.interactive && sys::interrupted() {
+            return Err(Errno::EINTR);
+        }
+        match sh.jobs.collect(false, sh.term.is_some()) {
+            Ok(true) => {}
+            Ok(false) => watch.sleep(),
             Err(_) => return Ok(State::Exited(127)),
         }
     }
@@ -329,7 +381,13 @@ fn flight(sh: &mut Shell, args: &[Bytes], io: &Fds) -> i32 {
     let words: Vec<&str> = words.iter().map(AsRef::as_ref).collect();
     match words.as_slice() {
         [] => match last_stages(sh) {
-            Ok(stages) => print(io, "flight", flight::report(&stages)),
+            Ok(stages) => {
+                let mut report = flight::report(&stages);
+                if !sh.flight.enabled {
+                    report += "the recorder is off, so later pipelines are not shown\n";
+                }
+                print(io, "flight", report)
+            }
             Err(msg) => fail(io, &format!("flight: {msg}")),
         },
         ["on"] => {
@@ -359,9 +417,18 @@ fn flight(sh: &mut Shell, args: &[Bytes], io: &Fds) -> i32 {
     }
 }
 
-fn last_stages(sh: &Shell) -> Result<Vec<Stage>, String> {
+fn last_stages(sh: &mut Shell) -> Result<Vec<Stage>, String> {
+    // A stage that has just failed must not pass for one that is still running,
+    // nor its output for complete.
+    let control = sh.term.is_some();
+    while sh.jobs.collect(false, control) == Ok(true) {}
     let Some(last) = &sh.flight.last else {
-        return Err("no pipeline has been recorded".into());
+        let hint = if sh.flight.enabled {
+            ""
+        } else {
+            " (the recorder is off; turn it on with `flight on`)"
+        };
+        return Err(format!("no pipeline has been recorded{hint}"));
     };
     let stages = last.borrow().stages();
     stages.map_err(|e| format!("cannot read the recording: {e}"))
@@ -432,7 +499,7 @@ const RESUME_USAGE: &str = "usage: resume [--partial] STAGE | command ...";
 
 /// Checks `resume N` before anything is started, and returns stages 1 to N of
 /// the last recording. Refuses incomplete data unless told otherwise.
-pub fn resume_source(sh: &Shell, argv: &[Bytes]) -> Result<Vec<Stage>, String> {
+pub fn resume_source(sh: &mut Shell, argv: &[Bytes]) -> Result<Vec<Stage>, String> {
     let (partial, n) = parse_resume(&argv[1..]).ok_or(RESUME_USAGE)?;
     let fail = |msg| format!("resume: {msg}");
     let mut stages = last_stages(sh).map_err(fail)?;
@@ -477,14 +544,16 @@ mod tests {
     #[test]
     fn paths_are_normalized_textually() {
         for (path, want) in [
-            ("b", "/a/b"),
+            ("b", "/usr/b"),
             ("..", "/"),
             ("../../..", "/"),
-            ("./b//c/../d/", "/a/b/d"),
+            ("./bin//../d/", "/usr/d"),
             ("/x/./y", "/x/y"),
             ("/", "/"),
         ] {
-            assert_eq!(text(&normalize(b"/a", path.as_bytes())), want, "{path}");
+            let got = normalize(b"/usr", path.as_bytes()).unwrap();
+            assert_eq!(text(&got), want, "{path}");
         }
+        assert_eq!(normalize(b"/usr", b"nosuch/.."), Err(Errno::ENOENT));
     }
 }

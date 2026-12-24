@@ -21,9 +21,14 @@ use env::Env;
 use exec::{Shell, Terminal, warn};
 use jobs::State;
 use lexer::SyntaxError;
+use nix::errno::Errno;
+use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+use nix::sys::signal::Signal;
 use std::ffi::OsStr;
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
+use std::os::fd::AsFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 
 const HELP: &str = "\
@@ -44,8 +49,8 @@ environment: PITOT_FLIGHT=on|off|SIZE   PITOT_HISTORY=FILE
 /// Where commands come from.
 enum Input {
     Terminal(Box<LineEditor>),
-    /// A script or a `-c` string, already in memory.
-    Text(Bytes),
+    /// A script or a `-c` string, already in memory, and how much was read.
+    Text(Bytes, usize),
     Stdin,
 }
 
@@ -67,10 +72,11 @@ impl Input {
                     Line::Eof => None,
                 }
             }
-            Input::Text(text) => {
-                let end = text.iter().position(|&c| c == b'\n');
-                let rest = text.split_off(end.map_or(text.len(), |i| i + 1));
-                let line = std::mem::replace(text, rest);
+            Input::Text(text, pos) => {
+                let rest = &text[*pos..];
+                let end = rest.iter().position(|&c| c == b'\n');
+                let line = rest[..end.map_or(rest.len(), |i| i + 1)].to_vec();
+                *pos += line.len();
                 (!line.is_empty()).then_some(line)
             }
             // One byte at a time: the commands being run share this input, and
@@ -93,7 +99,13 @@ impl Input {
 fn read_byte(byte: &mut [u8; 1]) -> bool {
     loop {
         match nix::unistd::read(std::io::stdin(), byte) {
-            Err(nix::errno::Errno::EINTR) => {}
+            Err(Errno::EINTR) => {}
+            // Whoever started the shell left its input non-blocking.
+            Err(Errno::EAGAIN) => {
+                let stdin = std::io::stdin();
+                let mut fds = [PollFd::new(stdin.as_fd(), PollFlags::POLLIN)];
+                let _ = poll(&mut fds, PollTimeout::NONE);
+            }
             result => return result == Ok(1),
         }
     }
@@ -101,7 +113,7 @@ fn read_byte(byte: &mut [u8; 1]) -> bool {
 
 impl Shell {
     fn run_input(&mut self, input: &mut Input) {
-        let interactive = self.term.is_some();
+        let interactive = self.interactive;
         let mut source = Bytes::new();
         while self.exit.is_none() {
             if source.is_empty() {
@@ -109,10 +121,15 @@ impl Shell {
             }
             let Some(line) = input.next_line(self, !source.is_empty()) else {
                 if !source.is_empty() {
-                    if let Err(e) = parser::parse(&source) {
-                        warn(&e.to_string());
+                    // An escaped newline at the very end continues nothing.
+                    let text = source.strip_suffix(b"\\\n").unwrap_or(&source);
+                    match parser::parse(text) {
+                        Ok(items) => self.run(&items),
+                        Err(e) => {
+                            warn(&e.to_string());
+                            self.env.status = 2;
+                        }
                     }
-                    self.env.status = 2;
                     source.clear();
                 } else if self.may_exit() {
                     break;
@@ -139,7 +156,7 @@ impl Shell {
                 }
                 Ok(items) => {
                     self.private = source.starts_with(b" ");
-                    sys::take_interrupt();
+                    sys::set_interrupted(false);
                     let warned = self.exit_warned;
                     self.run(&items);
                     if warned {
@@ -148,6 +165,12 @@ impl Shell {
                 }
             }
             source.clear();
+        }
+    }
+
+    fn release_terminal(&self) {
+        if let Some(term) = &self.term {
+            term.release();
         }
     }
 
@@ -162,17 +185,17 @@ impl Shell {
         false
     }
 
-    /// The logical working directory: `$PWD` while it is right.
-    pub fn cwd(&self) -> Bytes {
-        let same = |a: &OsStr| {
-            use std::os::unix::fs::MetadataExt;
-            let id = |p: &OsStr| std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
-            id(a).is_some() && id(a) == id(OsStr::new("."))
-        };
+    /// The logical working directory: `$PWD` while it is right. `None` if the
+    /// directory no longer exists.
+    pub fn cwd(&self) -> Option<Bytes> {
+        let id = |path: &OsStr| std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()));
+        let here = id(OsStr::new("."));
+        let real = builtins::physical_cwd()?;
         match self.env.get(b"PWD") {
-            Some(pwd) if pwd.starts_with(b"/") && same(OsStr::from_bytes(pwd)) => pwd.to_vec(),
-            _ => std::env::current_dir()
-                .map_or_else(|_| b"/".to_vec(), |d| d.into_os_string().into_vec()),
+            Some(pwd) if pwd.starts_with(b"/") && id(OsStr::from_bytes(pwd)) == here => {
+                Some(pwd.to_vec())
+            }
+            _ => Some(real),
         }
     }
 }
@@ -186,11 +209,11 @@ fn run(mut args: Vec<Bytes>) -> i32 {
     let mut input = Input::Stdin;
     match args.get(1).map(Vec::as_slice) {
         Some(b"--help") => {
-            print!("{HELP}");
+            let _ = std::io::stdout().write_all(HELP.as_bytes());
             return 0;
         }
         Some(b"--version") => {
-            println!("pitot {}", env!("CARGO_PKG_VERSION"));
+            let _ = writeln!(std::io::stdout(), "pitot {}", env!("CARGO_PKG_VERSION"));
             return 0;
         }
         Some(b"-c") => {
@@ -198,7 +221,7 @@ fn run(mut args: Vec<Bytes>) -> i32 {
                 warn("-c needs an argument");
                 return 2;
             }
-            input = Input::Text(args.remove(2));
+            input = Input::Text(args.remove(2), 0);
             args.remove(1);
             if args.len() > 1 {
                 args.remove(0); // the next argument becomes $0
@@ -213,7 +236,7 @@ fn run(mut args: Vec<Bytes>) -> i32 {
         }
         Some(script) => {
             match std::fs::read(OsStr::from_bytes(script)) {
-                Ok(text) => input = Input::Text(text),
+                Ok(text) => input = Input::Text(text, 0),
                 Err(e) => {
                     warn(&format!("{}: {e}", String::from_utf8_lossy(script)));
                     return 127;
@@ -224,33 +247,50 @@ fn run(mut args: Vec<Bytes>) -> i32 {
         None => {}
     }
 
+    // An ignored SIGCHLD is inherited across exec, and makes the kernel discard
+    // the exit statuses that a shell depends on.
+    sys::set_default(Signal::SIGCHLD);
     let mut sh = Shell::new(Env::from_process(args));
+    sh.env.unset(b"IFS"); // POSIX: not taken from the environment
+    if let Some(dir) = sh.cwd() {
+        sh.env.set(b"PWD", dir);
+    }
     let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     if interactive && matches!(input, Input::Stdin) {
         match start_interactive(&mut sh) {
             Ok(editor) => input = Input::Terminal(Box::new(editor)),
             Err(e) => {
                 warn(&format!("cannot use the terminal: {e}"));
+                sh.release_terminal();
                 return 1;
             }
         }
     }
-    sh.flight.enabled = sh.term.is_some();
+    sh.flight.enabled = sh.interactive;
     match sh.env.get(b"PITOT_FLIGHT") {
         Some(b"on") => sh.flight.enabled = true,
         Some(b"off") => sh.flight.enabled = false,
         Some(size) => match flight::parse_size(&String::from_utf8_lossy(size)) {
-            Some(limit) => sh.flight.limit = limit,
+            Some(limit) => {
+                sh.flight.enabled = true;
+                sh.flight.limit = limit;
+            }
             None => warn("PITOT_FLIGHT: expected on, off or a size such as 64M"),
         },
         None => {}
     }
     sh.run_input(&mut input);
+    sh.release_terminal();
     sh.exit.unwrap_or(sh.env.status)
 }
 
 fn start_interactive(sh: &mut Shell) -> Result<LineEditor, Box<dyn std::error::Error>> {
-    sh.term = Some(Terminal::acquire()?);
+    sh.interactive = true;
+    sys::install_shell_signals();
+    match Terminal::acquire() {
+        Ok(term) => sh.term = Some(term),
+        Err(e) => warn(&format!("no job control: {}", sys::reason(e))),
+    }
     let file = match (sh.env.get(b"PITOT_HISTORY"), sh.env.get(b"HOME")) {
         (Some(file), _) => Some(PathBuf::from(OsStr::from_bytes(file))),
         (None, Some(home)) => Some(PathBuf::from(OsStr::from_bytes(home)).join(".pitot_history")),

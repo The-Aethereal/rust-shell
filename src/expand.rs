@@ -24,10 +24,19 @@ pub fn fields(env: &Env, words: &[Word]) -> Vec<Bytes> {
 }
 
 /// Expands a word to exactly one string: no splitting and no globbing. Used
-/// for assignments and redirection targets.
+/// for redirection targets.
 pub fn single(env: &Env, word: &Word) -> Bytes {
+    join(env, tilde(env, word, false))
+}
+
+/// Like `single`, but `~` is also expanded after each `:`, as in `PATH=~/a:~/b`.
+pub fn assigned(env: &Env, word: &Word) -> Bytes {
+    join(env, tilde(env, word, true))
+}
+
+fn join(env: &Env, parts: Vec<Part>) -> Bytes {
     let mut out = Bytes::new();
-    for part in tilde(env, word).0 {
+    for part in parts {
         match part {
             Part::Lit { text, .. } => out.extend(text),
             Part::Param { param, .. } => out.extend(value(env, &param)),
@@ -41,52 +50,83 @@ fn unquote(field: &[QByte]) -> Bytes {
 }
 
 fn split(env: &Env, word: &Word) -> Vec<Vec<QByte>> {
-    let mut done = Vec::new();
-    // `None` means no field has been started, so an unquoted empty variable
-    // produces no argument while `""` produces an empty one.
-    let mut current: Option<Vec<QByte>> = None;
-    for part in tilde(env, word).0 {
+    let mut out = Fields {
+        done: Vec::new(),
+        current: None,
+    };
+    for part in tilde(env, word, false) {
         match part {
-            Part::Lit { text, quoted } => {
-                let field = current.get_or_insert_default();
-                field.extend(text.iter().map(|&c| (c, quoted)));
-            }
-            // `"$@"` keeps every positional parameter as its own field.
+            Part::Lit { text, quoted } => out.push(&text, quoted),
+            // Each positional parameter starts a new field. Quoted, `"$@"`
+            // keeps them whole, and unquoted they are split further.
             Part::Param {
-                param: Param::All { star: false },
-                quoted: true,
-            } => {
+                param: Param::All { star },
+                quoted,
+            } if !(star && quoted) => {
                 for (i, arg) in env.args.iter().skip(1).enumerate() {
                     if i > 0 {
-                        done.extend(current.take());
+                        out.finish();
                     }
-                    let field = current.get_or_insert_default();
-                    field.extend(arg.iter().map(|&c| (c, true)));
+                    if quoted {
+                        out.push(arg, true);
+                    } else {
+                        out.split(arg, ifs(env));
+                    }
                 }
             }
             Part::Param {
                 param,
                 quoted: true,
-            } => {
-                let field = current.get_or_insert_default();
-                field.extend(value(env, &param).iter().map(|&c| (c, true)));
-            }
-            Part::Param {
-                param,
-                quoted: false,
-            } => {
-                for c in value(env, &param) {
-                    if matches!(c, b' ' | b'\t' | b'\n') {
-                        done.extend(current.take());
-                    } else {
-                        current.get_or_insert_default().push((c, false));
-                    }
+            } => out.push(&value(env, &param), true),
+            Part::Param { param, .. } => out.split(&value(env, &param), ifs(env)),
+        }
+    }
+    out.finish();
+    out.done
+}
+
+struct Fields {
+    done: Vec<Vec<QByte>>,
+    /// `None` until something starts a field, so that an unquoted empty
+    /// variable gives no argument while `""` gives an empty one.
+    current: Option<Vec<QByte>>,
+}
+
+impl Fields {
+    fn push(&mut self, text: &[u8], quoted: bool) {
+        let field = self.current.get_or_insert_default();
+        field.extend(text.iter().map(|&c| (c, quoted)));
+    }
+
+    fn finish(&mut self) {
+        self.done.extend(self.current.take());
+    }
+
+    /// Splits at the characters in `ifs`. A run of blanks counts as one
+    /// separator. Any other character always ends a field, even an empty one,
+    /// and takes the blanks around it with it.
+    fn split(&mut self, text: &[u8], ifs: &[u8]) {
+        let mut after_blank = false;
+        for &c in text {
+            if !ifs.contains(&c) {
+                self.push(&[c], false);
+                after_blank = false;
+            } else if matches!(c, b' ' | b'\t' | b'\n') {
+                after_blank |= self.current.is_some();
+                self.finish();
+            } else {
+                if !after_blank {
+                    self.current.get_or_insert_default();
                 }
+                self.finish();
+                after_blank = false;
             }
         }
     }
-    done.extend(current);
-    done
+}
+
+fn ifs(env: &Env) -> &[u8] {
+    env.get(b"IFS").unwrap_or(b" \t\n")
 }
 
 fn value(env: &Env, param: &Param) -> Bytes {
@@ -100,33 +140,62 @@ fn value(env: &Env, param: &Param) -> Bytes {
             .map(|p| p.to_string().into())
             .unwrap_or_default(),
         Param::Count => env.args.len().saturating_sub(1).to_string().into(),
-        Param::All { .. } => env.args.get(1..).unwrap_or_default().join(&b' '),
+        Param::All { star } => {
+            let separator = if *star {
+                ifs(env).get(..1)
+            } else {
+                Some(b" ".as_slice())
+            };
+            let args = env.args.get(1..).unwrap_or_default();
+            args.join(separator.unwrap_or_default())
+        }
     }
 }
 
-/// Replaces a leading unquoted `~` or `~/` with `$HOME`.
-fn tilde(env: &Env, word: &Word) -> Word {
-    let mut parts = word.0.clone();
-    if let Some(Part::Lit {
-        text,
-        quoted: false,
-    }) = parts.first()
-        && text.first() == Some(&b'~')
-        && (text.get(1) == Some(&b'/') || (text.len() == 1 && parts.len() == 1))
-        && let Some(home) = env.get(b"HOME")
-    {
-        let rest = text[1..].to_vec();
-        let home = Part::Lit {
-            text: home.to_vec(),
-            quoted: true, // the result is not split or globbed
-        };
-        parts[0] = Part::Lit {
-            text: rest,
+/// Replaces each unquoted `~` that stands for `$HOME`: at the start of the
+/// word (or after a `:` in an assignment), and followed by `/` or the end.
+fn tilde(env: &Env, word: &Word, assignment: bool) -> Vec<Part> {
+    let Some(home) = env.get(b"HOME") else {
+        return word.0.clone();
+    };
+    let ends = |c: u8| c == b'/' || (assignment && c == b':');
+    let mut out = Vec::new();
+    let mut at_start = true;
+    for (i, part) in word.0.iter().enumerate() {
+        let Part::Lit {
+            text,
             quoted: false,
+        } = part
+        else {
+            out.push(part.clone());
+            at_start = false;
+            continue;
         };
-        parts.insert(0, home);
+        let mut plain = Bytes::new();
+        for (j, &c) in text.iter().enumerate() {
+            let next = text.get(j + 1);
+            let last = next.is_none() && i + 1 == word.0.len();
+            if at_start && c == b'~' && (last || next.is_some_and(|&c| ends(c))) {
+                let text = std::mem::take(&mut plain);
+                out.push(Part::Lit {
+                    text,
+                    quoted: false,
+                });
+                out.push(Part::Lit {
+                    text: home.to_vec(),
+                    quoted: true, // the result is not split or globbed
+                });
+            } else {
+                plain.push(c);
+            }
+            at_start = assignment && c == b':';
+        }
+        out.push(Part::Lit {
+            text: plain,
+            quoted: false,
+        });
     }
-    Word(parts)
+    out
 }
 
 #[cfg(test)]
@@ -152,6 +221,25 @@ mod tests {
         assert_eq!(run("$x"), ["a", "b"]);
         assert_eq!(run("\"$x\""), ["a  b"]);
         assert_eq!(run("1$x'2'"), ["1a", "b2"]);
+    }
+
+    #[test]
+    fn ifs_rules() {
+        let split = |text: &str, ifs: &str| -> Vec<String> {
+            let mut f = Fields {
+                done: Vec::new(),
+                current: None,
+            };
+            f.split(text.as_bytes(), ifs.as_bytes());
+            f.finish();
+            let fields = f.done.iter().map(|f| unquote(f));
+            fields.map(|f| String::from_utf8(f).unwrap()).collect()
+        };
+        assert_eq!(split("a:b::c", ":"), ["a", "b", "", "c"]);
+        assert_eq!(split(":a:", ":"), ["", "a"]);
+        assert_eq!(split(" a : b  c ", " :"), ["a", "b", "c"]);
+        assert_eq!(split("a: :b", " :"), ["a", "", "b"]);
+        assert_eq!(split("a b", ""), ["a b"]);
     }
 
     #[test]

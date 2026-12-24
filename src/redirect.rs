@@ -22,37 +22,48 @@ pub struct Fds(Vec<(RawFd, Option<OwnedFd>)>);
 impl Fds {
     /// Opens redirections from left to right, so that `>f 2>&1` and `2>&1 >f`
     /// differ as they should.
-    pub fn open(env: &Env, redirs: &[Redir]) -> Result<Fds, String> {
+    ///
+    /// An error is reported where the redirections so far say it should go, so
+    /// `cat 2>/dev/null <missing` is silent.
+    pub fn open(env: &Env, redirs: &[Redir]) -> Option<Fds> {
         let mut fds = Fds::default();
         for r in redirs {
-            let target = expand::single(env, &r.target);
-            let shown = String::from_utf8_lossy(&target).into_owned();
-            let source = match r.kind {
-                RedirKind::Read => Some(open_file(&target, OFlag::O_RDONLY)),
-                RedirKind::Write => Some(open_file(
-                    &target,
-                    OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_TRUNC,
-                )),
-                RedirKind::Append => Some(open_file(
-                    &target,
-                    OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_APPEND,
-                )),
-                RedirKind::Dup if target == b"-" => None,
-                RedirKind::Dup => {
-                    let fd = match target.as_slice() {
-                        [d @ b'0'..=b'9'] => RawFd::from(d - b'0'),
-                        _ => return Err(format!("{shown}: not a file descriptor")),
-                    };
-                    Some(fds.get(fd).ok_or(Errno::EBADF).and_then(sys::internal_dup))
-                }
-            };
-            let source = source
-                .transpose()
-                .map_err(|e| format!("{shown}: {}", e.desc()))?;
-            fds.0.retain(|(fd, _)| *fd != r.fd);
-            fds.0.push((r.fd, source));
+            if let Err(msg) = fds.add(env, r) {
+                fds.error(&msg);
+                return None;
+            }
         }
-        Ok(fds)
+        Some(fds)
+    }
+
+    fn add(&mut self, env: &Env, r: &Redir) -> Result<(), String> {
+        let target = expand::single(env, &r.target);
+        let shown = String::from_utf8_lossy(&target).into_owned();
+        let source = match r.kind {
+            RedirKind::Read => Some(open_file(&target, OFlag::O_RDONLY)),
+            RedirKind::Write => Some(open_file(
+                &target,
+                OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_TRUNC,
+            )),
+            RedirKind::Append => Some(open_file(
+                &target,
+                OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_APPEND,
+            )),
+            RedirKind::Dup if target == b"-" => None,
+            RedirKind::Dup => {
+                let fd = match target.as_slice() {
+                    [d @ b'0'..=b'9'] => RawFd::from(d - b'0'),
+                    _ => return Err(format!("{shown}: not a file descriptor")),
+                };
+                Some(self.get(fd).ok_or(Errno::EBADF).and_then(sys::internal_dup))
+            }
+        };
+        let source = source
+            .transpose()
+            .map_err(|e| format!("{shown}: {}", sys::reason(e)))?;
+        self.0.retain(|(fd, _)| *fd != r.fd);
+        self.0.push((r.fd, source));
+        Ok(())
     }
 
     /// The file behind a descriptor number, as the command sees it.
@@ -80,7 +91,7 @@ impl Fds {
         while !data.is_empty() {
             match write(fd, data) {
                 Ok(n) => data = &data[n..],
-                Err(Errno::EINTR) if !sys::take_interrupt() => {}
+                Err(Errno::EINTR) if !sys::interrupted() => {}
                 Err(e) => return Err(e),
             }
         }

@@ -5,17 +5,19 @@ use crate::env::Env;
 use crate::flight::{self, Flight, OutputFile, Recording};
 use crate::jobs::{Job, Jobs, Proc, State, signal_name};
 use crate::redirect::Fds;
-use crate::relay::{self, Ends, Relay};
-use crate::{builtins, expand, sys};
+use crate::relay::{Ends, Plumbing, Relay};
+use crate::sys::{self, Blocked};
+use crate::{builtins, expand};
 use nix::errno::Errno;
 use nix::sys::signal::{Signal, kill, killpg};
 use nix::sys::termios::{SetArg, Termios, tcgetattr, tcsetattr};
-use nix::unistd::{ForkResult, Pid, execve, getpgrp, setpgid, tcgetpgrp, tcsetpgrp};
+use nix::unistd::{
+    AccessFlags, ForkResult, Pid, access, execve, getpgrp, setpgid, tcgetpgrp, tcsetpgrp,
+};
 use std::cell::RefCell;
 use std::ffi::{CString, OsStr};
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::rc::Rc;
 use std::time::Instant;
@@ -24,7 +26,9 @@ pub struct Shell {
     pub env: Env,
     pub jobs: Jobs,
     pub flight: Flight,
-    /// Set when job control is on, which is when the shell is interactive.
+    /// Commands come from a terminal, so there are prompts and job reports.
+    pub interactive: bool,
+    /// Set when job control is on. An interactive shell normally has it.
     pub term: Option<Terminal>,
     /// Set by `exit`.
     pub exit: Option<i32>,
@@ -41,6 +45,8 @@ pub struct Shell {
 pub struct Terminal {
     fd: OwnedFd,
     pgid: Pid,
+    /// The group that had the terminal before, which gets it back on exit.
+    previous: Pid,
     modes: Termios,
 }
 
@@ -48,17 +54,38 @@ impl Terminal {
     /// Takes control of the terminal for an interactive shell.
     pub fn acquire() -> nix::Result<Terminal> {
         let fd = sys::internal_dup(std::io::stdin())?;
+        let previous = getpgrp();
         // If started in the background, stop until brought to the foreground.
-        while tcgetpgrp(&fd)? != getpgrp() {
-            killpg(getpgrp(), Signal::SIGTTIN)?;
+        // The kernel discards the stop if nobody could continue the shell, and
+        // then trying again would loop forever.
+        sys::set_default(Signal::SIGTTIN);
+        for _ in 0..10 {
+            if tcgetpgrp(&fd)? == previous {
+                break;
+            }
+            killpg(previous, Signal::SIGTTIN)?;
         }
-        sys::install_shell_signals();
+        sys::ignore(Signal::SIGTTIN);
+        if tcgetpgrp(&fd)? != previous {
+            return Err(Errno::ENOTTY);
+        }
         // A session leader already leads its own group, and may not move.
         let _ = setpgid(Pid::from_raw(0), Pid::from_raw(0));
         let pgid = getpgrp();
         tcsetpgrp(&fd, pgid)?;
         let modes = tcgetattr(&fd)?;
-        Ok(Terminal { fd, pgid, modes })
+        Ok(Terminal {
+            fd,
+            pgid,
+            previous,
+            modes,
+        })
+    }
+
+    /// Gives the terminal back to whoever started the shell. A caller without
+    /// job control, such as a script, would not take it back itself.
+    pub fn release(&self) {
+        let _ = tcsetpgrp(&self.fd, self.previous);
     }
 
     fn give_to(&self, pgid: Pid) {
@@ -101,6 +128,7 @@ impl Shell {
                 limit: flight::DEFAULT_LIMIT,
                 last: None,
             },
+            interactive: false,
             term: None,
             exit: None,
             private: false,
@@ -116,21 +144,27 @@ impl Shell {
                 self.env.status = self.start_background(&item.list);
             } else {
                 self.run_and_or(&item.list);
-                // Ctrl-C abandons the rest of the line, not just one command.
-                if self.term.is_some() && self.env.status == 128 + libc::SIGINT {
-                    return;
-                }
             }
-            if self.exit.is_some() {
+            if self.must_stop() {
                 return;
             }
         }
     }
 
+    /// After `exit`, or Ctrl-C, which abandons the whole line and not just the
+    /// command that was running.
+    fn must_stop(&mut self) -> bool {
+        if self.interactive && sys::interrupted() {
+            self.env.status = 128 + libc::SIGINT;
+            return true;
+        }
+        self.exit.is_some()
+    }
+
     fn run_and_or(&mut self, list: &AndOr) {
         self.env.status = self.run_pipeline(&list.first);
         for (connector, pipeline) in &list.rest {
-            if self.exit.is_some() {
+            if self.must_stop() {
                 return;
             }
             if (*connector == Connector::And) == (self.env.status == 0) {
@@ -168,12 +202,13 @@ impl Shell {
     /// Runs a builtin, or a command with only assignments and redirections,
     /// in the shell process itself.
     fn run_in_shell(&mut self, stage: &Stage) -> i32 {
-        let fds = match Fds::open(&self.env, &stage.cmd.redirs) {
-            Ok(fds) => fds,
-            Err(msg) => {
-                warn(&msg);
-                return 1;
+        let Some(fds) = Fds::open(&self.env, &stage.cmd.redirs) else {
+            // POSIX: for a special builtin this error ends a script.
+            let special = stage.argv.first().is_some_and(|n| builtins::is_special(n));
+            if special && !self.interactive {
+                self.exit = Some(2);
             }
+            return if special { 2 } else { 1 };
         };
         let Some(name) = stage.argv.first() else {
             self.assign(stage.cmd, false);
@@ -194,7 +229,7 @@ impl Shell {
 
     fn assign(&mut self, cmd: &Command, export: bool) {
         for (name, value) in &cmd.assigns {
-            let value = expand::single(&self.env, value);
+            let value = expand::assigned(&self.env, value);
             self.env.set(name, value);
             if export {
                 self.env.export(name);
@@ -217,7 +252,7 @@ impl Shell {
             && let Some(last) = job.procs.last()
         {
             self.env.last_background = Some(last.pid.as_raw());
-            if self.term.is_some() {
+            if self.interactive {
                 let line = format!("[{id}] {}\n", last.pid);
                 let _ = Fds::default().write(2, line.as_bytes());
             }
@@ -228,9 +263,10 @@ impl Shell {
     /// Runs `a && b &` in a forked copy of the shell.
     fn launch_list(&mut self, list: &AndOr) -> Result<usize, i32> {
         let started = Instant::now();
+        let blocked = Blocked::around_fork();
         match sys::fork() {
             Ok(ForkResult::Child) => {
-                self.enter_child(None, true);
+                self.enter_child(None, true, blocked);
                 self.run_and_or(list);
                 sys::exit_now(self.exit.unwrap_or(self.env.status))
             }
@@ -251,37 +287,41 @@ impl Shell {
             2
         })?;
         let output = output_file(&self.env, stages);
-        let (mut ends, relay) = self.connect(stages, !base.is_empty(), epoch)?;
+        let (mut plumbing, relay) = self.connect(stages, !base.is_empty(), epoch);
 
+        let blocked = Blocked::around_fork();
         let mut pgid = None;
         let mut procs: Vec<Proc> = Vec::new();
         for (i, stage) in stages.iter().enumerate() {
             let started = Instant::now();
-            match sys::fork() {
-                Ok(ForkResult::Child) => {
-                    let mine = std::mem::take(&mut ends[i]);
+            let forked = plumbing
+                .next(i + 1 == stages.len())
+                .and_then(|ends| Ok((sys::fork()?, ends)));
+            match forked {
+                Ok((ForkResult::Child, ends)) => {
                     // The other stages' pipe ends must not stay open here: a
                     // copy of a write end would hide end-of-file from its
-                    // reader.
-                    drop(ends);
+                    // reader. The parent drops its copies for the same reason,
+                    // `ends` at the end of each iteration.
+                    drop(plumbing);
                     drop(relay);
-                    self.enter_child(pgid, background);
-                    self.run_stage(stage, mine)
+                    self.enter_child(pgid, background, blocked);
+                    self.run_stage(stage, ends)
                 }
-                Ok(ForkResult::Parent { child }) => {
+                Ok((ForkResult::Parent { child }, _)) => {
                     pgid = self.join_group(child, pgid);
                     procs.push(Proc::new(child, started));
-                    ends[i] = Ends::default(); // the same reason, in the shell
                 }
                 Err(e) => {
-                    for p in &procs {
-                        let _ = kill(p.pid, Signal::SIGKILL);
-                    }
-                    return Err(cannot_start(e));
+                    let status = cannot_start(e);
+                    self.abandon(Job::new(text.to_string(), pgid, procs));
+                    return Err(status);
                 }
             }
         }
+        drop(blocked);
 
+        let relay_pid = relay.as_ref().map(|r| r.pid);
         let recording = relay.map(|relay| {
             let texts = stages.iter().map(|s| s.cmd.text.clone()).collect();
             let rec = Recording::new(epoch, base, texts, procs.clone(), relay, output);
@@ -291,8 +331,29 @@ impl Shell {
             self.flight.last.clone_from(&recording);
         }
         let mut job = Job::new(text.to_string(), pgid, procs);
+        job.relay = relay_pid;
         job.recording = recording;
         Ok(self.jobs.add(job))
+    }
+
+    /// Cleans up after a pipeline that could only be started in part.
+    fn abandon(&mut self, job: Job) {
+        for p in &job.procs {
+            let _ = kill(p.pid, Signal::SIGKILL);
+        }
+        let id = self.jobs.add(job);
+        // Reap them before taking the terminal back. Until it is dead, the
+        // first stage may still be about to claim the terminal for itself.
+        while self.jobs.get(id).is_some_and(|j| !j.state().is_done()) {
+            match self.jobs.collect(true, self.term.is_some()) {
+                Ok(_) | Err(Errno::EINTR) => {}
+                Err(_) => break,
+            }
+        }
+        self.jobs.remove(id);
+        if let Some(term) = &mut self.term {
+            term.take_back(State::Killed(libc::SIGKILL));
+        }
     }
 
     /// Creates the pipes between the stages, through a relay if the pipeline
@@ -302,7 +363,7 @@ impl Shell {
         stages: &[Stage],
         resumed: bool,
         epoch: Instant,
-    ) -> Result<(Vec<Ends>, Option<Relay>), i32> {
+    ) -> (Plumbing, Option<Relay>) {
         let looks_back = matches!(
             stages[0].argv.first().map(Vec::as_slice),
             Some(b"peek" | b"flight")
@@ -313,16 +374,15 @@ impl Shell {
                 limits[0] = 0; // this data is already in the reused capture
             }
             match Relay::start(&limits, epoch) {
-                Ok((ends, relay)) => return Ok((ends, Some(relay))),
+                Ok((plumbing, relay)) => return (plumbing, Some(relay)),
                 Err(e) => warn(&format!("flight: not recording: {e}")),
             }
         }
-        let ends = relay::plain_pipes(stages.len()).map_err(cannot_start)?;
-        Ok((ends, None))
+        (Plumbing::direct(), None)
     }
 
     /// For `resume N | ...`, the stages up to N of the last recording.
-    fn resume_base(&self, stages: &[Stage]) -> Result<Vec<flight::Stage>, String> {
+    fn resume_base(&mut self, stages: &[Stage]) -> Result<Vec<flight::Stage>, String> {
         let is_resume = |s: &Stage| s.argv.first().is_some_and(|a| a == b"resume");
         if stages.iter().skip(1).any(is_resume) {
             return Err("resume: must be the first stage of a pipeline".into());
@@ -343,8 +403,9 @@ impl Shell {
         Some(group)
     }
 
-    /// Turns a freshly forked child into a non-interactive subshell.
-    fn enter_child(&mut self, pgid: Option<Pid>, background: bool) {
+    /// Turns a freshly forked child into a non-interactive subshell. The order
+    /// of the steps matters.
+    fn enter_child(&mut self, pgid: Option<Pid>, background: bool, blocked: Blocked) {
         let job_control = self.term.is_some();
         if let Some(term) = self.term.take() {
             let me = nix::unistd::getpid();
@@ -356,7 +417,10 @@ impl Shell {
                 term.give_to(getpgrp());
             }
         }
-        sys::reset_signals(job_control);
+        sys::reset_signals(self.interactive);
+        // A Ctrl-C that arrived since the fork takes effect here.
+        drop(blocked);
+        self.interactive = false;
         if background && !job_control {
             // POSIX: with no job control to protect them, background commands
             // ignore the keyboard's signals and do not compete for its input.
@@ -371,20 +435,19 @@ impl Shell {
 
     /// Runs one pipeline stage in its own process.
     fn run_stage(&mut self, stage: &Stage, ends: Ends) -> ! {
-        let mut ready = Ok(());
-        for (fd, target) in [(&ends.stdin, 0), (&ends.stdout, 1)] {
-            if let Some(fd) = fd {
-                ready = ready.and_then(|()| sys::dup_onto(fd, target));
-            }
-        }
+        let pipes = [(&ends.stdin, 0), (&ends.stdout, 1)];
+        let piped = pipes.into_iter().try_for_each(|(fd, target)| match fd {
+            Some(fd) => sys::dup_onto(fd, target),
+            None => Ok(()),
+        });
         self.in_pipeline = ends.stdout.is_some();
         drop(ends);
-        let ready = ready
-            .map_err(|e| e.desc().to_string())
-            .and_then(|()| Fds::open(&self.env, &stage.cmd.redirs))
-            .and_then(|fds| fds.apply().map_err(|e| e.desc().to_string()));
-        if let Err(msg) = ready {
-            warn(&msg);
+        let ready = piped.and_then(|()| match Fds::open(&self.env, &stage.cmd.redirs) {
+            Some(fds) => fds.apply(),
+            None => sys::exit_now(1), // already explained
+        });
+        if let Err(e) = ready {
+            warn(&sys::reason(e));
             sys::exit_now(1);
         }
         self.assign(stage.cmd, true);
@@ -413,8 +476,21 @@ impl Shell {
             }
             match self.jobs.collect(true, self.term.is_some()) {
                 Ok(_) | Err(Errno::EINTR) => {}
-                Err(_) => break, // no children left to wait for
+                Err(_) => {
+                    state = State::Exited(127); // no child left to wait for
+                    break;
+                }
             }
+        }
+        if let Some(job) = self.jobs.get(id)
+            && self.interactive
+            && job
+                .procs
+                .iter()
+                .any(|p| p.state == State::Killed(libc::SIGINT))
+        {
+            // The terminal sent the signal to the job's group, not to the shell.
+            sys::set_interrupted(true);
         }
         let left = self.term.as_mut().and_then(|t| t.take_back(state));
         if let State::Stopped(_) = state {
@@ -429,13 +505,30 @@ impl Shell {
             }
         } else if let Some(job) = self.jobs.remove(id) {
             self.explain_death(&job, state);
+            return self.final_status(&job, state);
+        }
+        state.code()
+    }
+
+    /// The status of a finished job. If its relay did not end normally, the
+    /// stages saw an early end-of-file that looks just like a real one, so
+    /// their success means nothing.
+    pub fn final_status(&mut self, job: &Job, state: State) -> i32 {
+        let relay_failed = match (job.relay, &job.recording) {
+            // Normally it ends just before the last stage does.
+            (Some(pid), Some(rec)) if rec.borrow().relay_ended(50) => self.jobs.reap_relay(pid),
+            _ => false,
+        };
+        if relay_failed {
+            warn("flight: the recorder was killed, so the pipeline's data was cut short");
+            return state.code().max(1);
         }
         state.code()
     }
 
     fn explain_death(&self, job: &Job, state: State) {
         match state {
-            State::Killed(libc::SIGINT) if self.term.is_some() => {
+            State::Killed(libc::SIGINT) if self.interactive => {
                 let _ = Fds::default().write(2, b"\n"); // move past the `^C`
             }
             State::Killed(sig) if sig != libc::SIGINT && sig != libc::SIGPIPE => {
@@ -451,7 +544,9 @@ impl Shell {
             return 1;
         };
         job.mark_continued();
-        let (pgid, modes) = (job.pgid, job.modes.take());
+        let pgid = job.pgid;
+        // Kept while in the background, for a later `fg`.
+        let modes = job.modes.take_if(|_| foreground);
         self.jobs.touch(id);
         let Some(pgid) = pgid else { return 1 };
         if foreground && let Some(term) = &self.term {
@@ -474,7 +569,7 @@ impl Shell {
     /// what changed. Called before each prompt.
     pub fn report_jobs(&mut self) {
         while self.jobs.collect(false, self.term.is_some()) == Ok(true) {}
-        if self.term.is_none() {
+        if !self.interactive {
             return; // finished jobs stay in the table for `wait`
         }
         let news: Vec<&Job> = self.jobs.list.iter().filter(|j| j.news).collect();
@@ -487,56 +582,52 @@ impl Shell {
 }
 
 fn cannot_start(e: Errno) -> i32 {
-    warn(&format!("cannot start the command: {}", e.desc()));
+    warn(&format!("cannot start the command: {}", sys::reason(e)));
     126
 }
 
-/// If the last stage's standard output is redirected to a regular file, notes
-/// the file so that the bytes written can be reported.
+/// Notes the file that the last stage's output goes to, if there is one, so
+/// that the bytes written can be reported.
 fn output_file(env: &Env, stages: &[Stage]) -> Option<OutputFile> {
     let redirs = &stages.last()?.cmd.redirs;
     let last: &Redir = redirs.iter().rfind(|r| r.fd == 1)?;
-    let target = expand::single(env, &last.target);
-    let path = std::path::absolute(OsStr::from_bytes(&target)).ok()?;
-    let meta = std::fs::metadata(&path).ok();
-    if last.kind == RedirKind::Dup || meta.as_ref().is_some_and(|m| !m.is_file()) {
+    if !matches!(last.kind, RedirKind::Write | RedirKind::Append) {
         return None;
     }
-    let size_before = match last.kind {
-        RedirKind::Append => meta.map_or(0, |m| m.len()),
-        _ => 0,
-    };
-    Some(OutputFile { path, size_before })
+    let target = expand::single(env, &last.target);
+    let path = std::path::absolute(OsStr::from_bytes(&target)).ok()?;
+    Some(OutputFile::new(path, last.kind == RedirKind::Append))
 }
 
 /// Finds a command in `PATH`. A file that exists but may not be executed gives
 /// EACCES, so that the caller can tell 126 from 127.
 pub fn find_command(env: &Env, name: &[u8]) -> Result<Bytes, Errno> {
     if name.contains(&b'/') {
-        return is_executable(name).map(|()| name.to_vec());
+        return check_executable(name).map(|()| name.to_vec());
     }
     let mut error = Errno::ENOENT;
     let path = env.get(b"PATH").unwrap_or(b"/usr/bin:/bin");
-    for dir in path.split(|&c| c == b':') {
+    for dir in path.split(|&c| c == b':').filter(|_| !name.is_empty()) {
         let dir = if dir.is_empty() { b"." } else { dir };
         let full = [dir, b"/", name].concat();
-        match is_executable(&full) {
-            Ok(()) if !name.is_empty() => return Ok(full),
-            Err(Errno::EACCES) => error = Errno::EACCES,
-            _ => {}
+        match check_executable(&full) {
+            Ok(()) => return Ok(full),
+            Err(Errno::EACCES) if Path::new(OsStr::from_bytes(&full)).is_file() => {
+                error = Errno::EACCES;
+            }
+            Err(_) => {}
         }
     }
     Err(error)
 }
 
-fn is_executable(path: &[u8]) -> Result<(), Errno> {
-    let meta = std::fs::metadata(Path::new(OsStr::from_bytes(path)))
-        .map_err(|e| Errno::from_raw(e.raw_os_error().unwrap_or(libc::ENOENT)))?;
-    if meta.is_file() && meta.permissions().mode() & 0o111 != 0 {
-        Ok(())
-    } else {
-        Err(Errno::EACCES)
+fn check_executable(path: &[u8]) -> Result<(), Errno> {
+    let path = Path::new(OsStr::from_bytes(path));
+    access(path, AccessFlags::X_OK)?;
+    if path.is_dir() {
+        return Err(Errno::EACCES); // for a directory, X_OK means searchable
     }
+    Ok(())
 }
 
 /// Replaces this process with an external command.
@@ -549,8 +640,8 @@ fn exec(env: &Env, argv: &[Bytes]) -> ! {
             sys::exit_now(127)
         }
         Err(e) => {
-            warn(&format!("{name}: {}", e.desc()));
-            sys::exit_now(if e == Errno::EACCES { 126 } else { 127 })
+            warn(&format!("{name}: {}", sys::reason(e)));
+            sys::exit_now(not_run(e))
         }
     };
     let c = |s: &Bytes| CString::new(s.as_slice()).unwrap_or_default();
@@ -563,6 +654,15 @@ fn exec(env: &Env, argv: &[Bytes]) -> ! {
         args.insert(0, c"sh".into());
         error = execve(c"/bin/sh", &args, &envp).unwrap_err();
     }
-    warn(&format!("{name}: {}", error.desc()));
-    sys::exit_now(126)
+    warn(&format!("{name}: {}", sys::reason(error)));
+    sys::exit_now(not_run(error)) // ENOENT here: the `#!` interpreter is missing
+}
+
+/// POSIX: 127 if there was nothing to run, 126 if it could not be run.
+fn not_run(e: Errno) -> i32 {
+    if matches!(e, Errno::ENOENT | Errno::ENOTDIR) {
+        127
+    } else {
+        126
+    }
 }

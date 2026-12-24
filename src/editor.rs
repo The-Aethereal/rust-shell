@@ -64,6 +64,10 @@ impl LineEditor {
                 Line::Text(line)
             }
             Err(ReadlineError::Interrupted) => Line::Interrupted,
+            Err(ReadlineError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidData => {
+                crate::exec::warn("input is not valid UTF-8");
+                Line::Interrupted
+            }
             Err(_) => Line::Eof,
         }
     }
