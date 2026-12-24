@@ -162,17 +162,13 @@ The demo at the top uses the script [`demo/fetch-logs`](demo/fetch-logs), so you
 
 ```mermaid
 flowchart LR
-  I[Terminal, script or -c] --> L[Lexer]
-  L --> P[Parser]
-  P --> T[Syntax tree]
-  T --> E[Executor]
-  E --> X[Expansion]
+  I[Input] --> L[Lexer and parser]
+  L --> E[Executor]
   E --> S[Stages]
   E --> R[Relay]
   E --> J[Job table]
   S <--> R
-  R --> C[Captures and counters]
-  C --> F[flight, peek, resume]
+  R --> F[flight, peek, resume]
   J --> F
 ```
 
@@ -252,21 +248,17 @@ Why should an extra process not be slower? It adds a second buffer, so that writ
 
 ### When is a capture complete?
 
-```mermaid
-flowchart TD
-  A{Has the whole pipeline ended?} -->|no| N[Incomplete]
-  A -->|yes| B{Did the reader stop early?}
-  B -->|yes| N
-  B -->|no| C{Was the writer killed?}
-  C -->|yes| N
-  C -->|no| D{Was every byte kept?}
-  D -->|no| N
-  D -->|yes| E{Was the data it worked on complete?}
-  E -->|no| N
-  E -->|yes| Y[Complete: resume accepts it]
-```
+Only if the answer to all of these is yes. Otherwise `peek`, `flight` and `resume` say what is missing:
 
-The last question matters most. If stage 2 was killed, stage 3 may exit cleanly with a wrong result, so its capture is marked too. A plain non-zero exit does not count as damage, because `grep` returns 1 when it finds nothing. `flight` shows the exit code instead.
+| Question | What you are told if not |
+|---|---|
+| Has the whole pipeline ended? | `the pipeline is still running` |
+| Did the next stage read to the end? | `stage 2 stopped reading before stage 1 finished writing` |
+| Did the writer end without being killed? | `stage 1 was killed by SIGKILL` |
+| Was every byte kept? | `kept the first 1.0 KiB of 3.8 KiB` |
+| Was the data that it worked on complete? | `stage 1's output was incomplete` |
+
+The last question is easy to miss. If stage 2 is killed, stage 3 may still exit cleanly with a wrong result, so stage 3's capture is marked too. A plain non-zero exit does not count as damage, because `grep` returns 1 when it finds nothing. `flight` shows the exit code instead.
 
 ### Early exit
 
