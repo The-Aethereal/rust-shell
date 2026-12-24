@@ -227,14 +227,8 @@ const SHELL_SIGNALS: [Signal; 6] = [
 ];
 
 fn set_handler(signal: Signal, handler: SigHandler) {
-    let flags = match handler {
-        // The shell's own blocking calls must return EINTR on Ctrl-C.
-        SigHandler::Handler(_) => SaFlags::empty(),
-        // On macOS this flag also matters for the default action, and lasts
-        // across exec. Without it, `cat` fails with EINTR after Ctrl-Z and `fg`.
-        _ => SaFlags::SA_RESTART,
-    };
-    let action = SigAction::new(handler, flags, SigSet::empty());
+    // No SA_RESTART: a blocked system call must return EINTR on Ctrl-C.
+    let action = SigAction::new(handler, SaFlags::empty(), SigSet::empty());
     // SAFETY: the only handlers ever installed are the two above, which are
     // async-signal-safe. Failure is impossible for these signal numbers.
     let _ = unsafe { sigaction(signal, &action) };
