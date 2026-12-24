@@ -373,34 +373,38 @@ fn run(mut links: Vec<Link>, file: &File, mut stats: Stats, epoch: Instant) {
 /// each link, whether its reading stage has gone.
 fn wait(links: &[Link], timeout_ms: u16) -> Vec<bool> {
     let mut fds = Vec::new();
-    let mut owner = Vec::new();
-    for (i, link) in links.iter().enumerate() {
-        let Some(down) = &link.down else { continue };
-        let blocked = !link.pending.is_empty();
-        // With no events requested, poll still reports a closed reader. That
-        // is how an idle writer is released as soon as its reader exits.
-        let want = if blocked {
-            PollFlags::POLLOUT
-        } else {
-            PollFlags::empty()
-        };
-        fds.push(PollFd::new(down.as_fd(), want));
-        owner.push(Some(i));
-        if let Some(up) = link.up.as_ref().filter(|_| !blocked) {
-            fds.push(PollFd::new(up.as_fd(), PollFlags::POLLIN));
-            owner.push(None);
-        }
-    }
-    let mut gone = vec![false; links.len()];
-    if poll(&mut fds, PollTimeout::from(timeout_ms)).is_ok() {
-        for (fd, owner) in fds.iter().zip(owner) {
-            let failed = PollFlags::POLLERR | PollFlags::POLLHUP;
-            if let Some(i) = owner {
-                gone[i] = fd.revents().is_some_and(|r| r.intersects(failed));
+    for link in links {
+        // Linux reports a closed reader even when no events are requested, so
+        // that an idle writer is released as soon as its reader exits.
+        if let Some(down) = &link.down {
+            let blocked = !link.pending.is_empty();
+            let want = if blocked {
+                PollFlags::POLLOUT
+            } else {
+                PollFlags::empty()
+            };
+            fds.push(PollFd::new(down.as_fd(), want));
+            if let Some(up) = link.up.as_ref().filter(|_| !blocked) {
+                fds.push(PollFd::new(up.as_fd(), PollFlags::POLLIN));
             }
         }
     }
-    gone
+    let _ = poll(&mut fds, PollTimeout::from(timeout_ms)); // EINTR is a wake-up too
+    links
+        .iter()
+        .map(|l| l.down.as_ref().is_some_and(reader_is_gone))
+        .collect()
+}
+
+/// macOS only reports a closed reader to a poll that asks for POLLOUT. Asking
+/// for it above would return at once whenever the pipe has room, so it is a
+/// separate check that does not wait. On macOS an idle writer is therefore
+/// released at the next wake-up, up to `MAX_SLEEP_MS` later.
+fn reader_is_gone(down: &OwnedFd) -> bool {
+    let mut fds = [PollFd::new(down.as_fd(), PollFlags::POLLOUT)];
+    let gone = PollFlags::POLLERR | PollFlags::POLLHUP;
+    poll(&mut fds, PollTimeout::ZERO).is_ok()
+        && fds[0].revents().is_some_and(|r| r.intersects(gone))
 }
 
 #[cfg(test)]
