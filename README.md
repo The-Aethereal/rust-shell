@@ -152,11 +152,14 @@ What the recorder is for: changing the last stages of a pipeline whose first sta
 - The extra pipe lets a writer get up to about 128 KiB further ahead of its reader. A writer that would have been stopped by SIGPIPE may therefore finish instead.
 - "in" counts bytes delivered to a stage's pipe. A stage such as `head` may not read them all.
 - Captures are private from other users, but not from other programs you run, and they can be swapped to disk. Start a line with a space to keep it out of both the recording and the history, set `flight limit 0` to keep only the numbers, or use `flight clear`.
+- Each link needs four descriptors while the pipeline starts. If they run out, the pipeline runs unrecorded, with a warning.
 - On macOS the system does not say how full a pipe is, so "busy" is less precise there for a slow stage that uses little CPU.
 
 **The shell**
 - No `if`, loops, functions, subshells, here-documents, arithmetic, `$(...)` or `${name:-default}`. They are refused with an error and never misread.
 - No aliases, no `CDPATH`, and `kill` takes process IDs but not `%1`.
+- Background jobs are not sent SIGHUP when the terminal closes, so they keep running.
+- Children always start with SIGPIPE at its default, even if whoever started pitot had it ignored. Rust changes the setting before `main` runs, so the original is not known.
 - Finished background jobs are collected at the next prompt. `flight` then shows their wall time as an upper bound (`<3.10s`).
 
 ## Origin
