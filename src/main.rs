@@ -1,4 +1,7 @@
 #[allow(unused_imports)] 
+mod env;
+mod expand;
+mod glob;
 mod ast;
 mod lexer;
 mod parser;
