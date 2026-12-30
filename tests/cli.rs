@@ -313,6 +313,10 @@ fn kill_sends_signals_to_processes_and_jobs() {
             "kill 2>f || kill %1 2>>f || kill x 2>>f || kill -NO 1 2>>f || grep -c . f",
             "4\n",
         ),
+        (
+            "true & sleep 0.2; kill %1 2>f; grep -c 'already finished' f",
+            "1\n",
+        ),
         ("true & wait; kill %1 2>f; grep -c 'no such job' f", "1\n"),
     ]);
 }
