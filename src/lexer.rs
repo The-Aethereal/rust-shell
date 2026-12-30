@@ -49,57 +49,118 @@ const OPERATORS: [&str; 20] = [
     ">", "\n", "(", ")",
 ];
 
-pub fn lex(src: &[u8]) -> Result<Vec<Token>, SyntaxError> {
-    if src.contains(&0) {
-        return invalid("input contains a NUL byte");
-    }
-    let mut lx = Lexer {
-        src,
-        pos: 0,
-        joins_next_line: false,
-    };
-    let mut out = Vec::new();
-    loop {
-        lx.skip_blanks();
-        let start = lx.pos;
-        let Some(c) = lx.peek() else {
-            if lx.joins_next_line {
-                return incomplete("unexpected end of input after `\\`");
-            }
-            return Ok(out);
-        };
-        let tok = if let Some(op) = lx.operator() {
-            match op {
-                "<<" => return invalid("here-documents (`<<`) are not supported"),
-                "<>" => return invalid("`<>` is not supported"),
-                "<(" | ">(" => return invalid("process substitution is not supported"),
-                // To sh this is `&` and then `>`, which is never what is meant.
-                "&>" => return invalid("`&>` is not supported (use `>file 2>&1`)"),
-                op => Tok::Op(op),
-            }
-        } else if let Some(n) = lx.io_number(c) {
-            Tok::IoNumber(n)
-        } else {
-            Tok::Word(lx.word()?)
-        };
-        out.push(Token {
-            tok,
-            start,
-            end: lx.pos,
-        });
-    }
-}
-
-struct Lexer<'a> {
-    src: &'a [u8],
+/// Holds the source of one command and turns it into tokens.
+///
+/// A command can span many lines, and the shell must know after each one whether
+/// it is complete. So the lexer keeps its state, down to the open quote, and goes
+/// on from there when a line is added, instead of starting over.
+#[derive(Default)]
+pub struct Lexer {
+    pub src: Bytes,
+    pub toks: Vec<Token>,
     pos: usize,
-    /// The input ends in an escaped newline, so the next line belongs to it.
+    /// The word at the end of the source, if it is not finished yet.
+    word: Option<PartialWord>,
+    /// The source ends in an escaped newline, so the next line belongs to it.
     /// The last bytes alone cannot tell: in `\\` the second backslash is
     /// itself escaped, and in a comment a backslash means nothing.
     joins_next_line: bool,
 }
 
-impl Lexer<'_> {
+#[derive(Default)]
+struct PartialWord {
+    start: usize,
+    text: WordBuilder,
+    quote: Quote,
+}
+
+#[derive(Default, Clone, Copy)]
+enum Quote {
+    #[default]
+    None,
+    Single,
+    /// Holds how many parts the word had before the quote.
+    Double(usize),
+}
+
+impl Lexer {
+    /// Adds a line, or anything that ends where a line does, and reads it. The
+    /// tokens are only complete if the result is `Ok`.
+    pub fn add(&mut self, line: &[u8]) -> Result<(), SyntaxError> {
+        if line.contains(&0) {
+            return invalid("input contains a NUL byte");
+        }
+        self.src.extend_from_slice(line);
+        self.joins_next_line = false;
+        self.run()?;
+        if self.joins_next_line {
+            return incomplete("unexpected end of input after `\\`");
+        }
+        Ok(())
+    }
+
+    /// Reads what is left when there are no more lines: an escaped newline at
+    /// the very end continues nothing.
+    pub fn finish(&mut self) -> Result<(), SyntaxError> {
+        self.joins_next_line = false;
+        self.run()
+    }
+
+    fn run(&mut self) -> Result<(), SyntaxError> {
+        loop {
+            if self.word.is_none() {
+                self.skip_blanks();
+                let start = self.pos;
+                let Some(c) = self.peek() else {
+                    return Ok(());
+                };
+                let tok = if let Some(op) = self.operator() {
+                    match op {
+                        "<<" => return invalid("here-documents (`<<`) are not supported"),
+                        "<>" => return invalid("`<>` is not supported"),
+                        "<(" | ">(" => return invalid("process substitution is not supported"),
+                        // To sh this is `&` and then `>`, which is never what is
+                        // meant.
+                        "&>" => return invalid("`&>` is not supported (use `>file 2>&1`)"),
+                        op => Some(Tok::Op(op)),
+                    }
+                } else {
+                    self.io_number(c).map(Tok::IoNumber)
+                };
+                if self.joins_next_line {
+                    // The next line may turn `&` into `&&`.
+                    self.pos = start;
+                    return Ok(());
+                }
+                if let Some(tok) = tok {
+                    let end = self.pos;
+                    self.toks.push(Token { tok, start, end });
+                    continue;
+                }
+                self.word = Some(PartialWord {
+                    start,
+                    ..PartialWord::default()
+                });
+            }
+            let Some(mut word) = self.word.take() else {
+                continue;
+            };
+            let result = self.read_word(&mut word);
+            if result.is_err() || self.joins_next_line {
+                self.word = Some(word);
+                return result;
+            }
+            if has_braces(&word.text.0) {
+                return invalid("brace expansion is not supported (quote the `{`)");
+            }
+            self.toks.push(Token {
+                tok: Tok::Word(Word(word.text.0)),
+                start: word.start,
+                end: self.pos,
+            });
+        }
+    }
+
     /// The current character. An escaped newline joins two lines, anywhere but
     /// in single quotes, and is skipped here so that no caller ever sees it.
     fn peek(&mut self) -> Option<u8> {
@@ -159,23 +220,46 @@ impl Lexer<'_> {
         }
     }
 
-    fn word(&mut self) -> Result<Word, SyntaxError> {
-        let mut w = WordBuilder::default();
-        while let Some(c) = self.peek() {
+    /// Reads up to the end of the word or of the source.
+    fn read_word(&mut self, word: &mut PartialWord) -> Result<(), SyntaxError> {
+        let PartialWord { text: w, quote, .. } = word;
+        loop {
+            match *quote {
+                Quote::None => {}
+                Quote::Single => {
+                    let rest = &self.src[self.pos..];
+                    let end = rest.iter().position(|&c| c == b'\'');
+                    let len = end.unwrap_or(rest.len());
+                    w.lit(&rest[..len], true);
+                    self.pos += len;
+                    if end.is_none() {
+                        return incomplete("unclosed single quote");
+                    }
+                    self.pos += 1;
+                    *quote = Quote::None;
+                }
+                Quote::Double(parts) => {
+                    self.double_quoted(w)?;
+                    if w.0.len() == parts {
+                        w.lit(b"", true); // `""` is an empty argument, not none
+                    }
+                    *quote = Quote::None;
+                }
+            }
+            let Some(c) = self.peek() else {
+                return Ok(());
+            };
             match c {
-                b' ' | b'\t' | b'\n' | b'|' | b'&' | b';' | b'<' | b'>' | b'(' | b')' => break,
+                b' ' | b'\t' | b'\n' | b'|' | b'&' | b';' | b'<' | b'>' | b'(' | b')' => {
+                    return Ok(());
+                }
                 b'\'' => {
                     self.pos += 1;
-                    let rest = &self.src[self.pos..];
-                    let Some(len) = rest.iter().position(|&c| c == b'\'') else {
-                        return incomplete("unclosed single quote");
-                    };
-                    w.lit(&rest[..len], true);
-                    self.pos += len + 1;
+                    *quote = Quote::Single;
                 }
                 b'"' => {
                     self.pos += 1;
-                    self.double_quoted(&mut w)?;
+                    *quote = Quote::Double(w.0.len());
                 }
                 b'\\' => {
                     self.pos += 1;
@@ -184,7 +268,12 @@ impl Lexer<'_> {
                     self.pos += usize::from(c.is_some());
                     w.lit(&[c.unwrap_or(b'\\')], true);
                 }
-                b'$' => self.dollar(&mut w, false)?,
+                b'$' => {
+                    self.dollar(w, false)?;
+                    if self.joins_next_line {
+                        return Ok(());
+                    }
+                }
                 b'`' => return invalid("command substitution is not supported"),
                 c => {
                     self.pos += 1;
@@ -192,25 +281,17 @@ impl Lexer<'_> {
                 }
             }
         }
-        if has_braces(&w.0) {
-            return invalid("brace expansion is not supported (quote the `{`)");
-        }
-        Ok(Word(w.0))
     }
 
+    /// Reads up to and including the closing quote.
     fn double_quoted(&mut self, w: &mut WordBuilder) -> Result<(), SyntaxError> {
-        let parts = w.0.len();
-        loop {
-            match self.peek() {
-                None => return incomplete("unclosed double quote"),
-                Some(b'"') => {
+        while let Some(c) = self.peek() {
+            match c {
+                b'"' => {
                     self.pos += 1;
-                    if w.0.len() == parts {
-                        w.lit(b"", true); // `""` is an empty argument, not none
-                    }
                     return Ok(());
                 }
-                Some(b'\\') => {
+                b'\\' => {
                     self.pos += 1;
                     match self.src.get(self.pos).copied() {
                         Some(c @ (b'$' | b'`' | b'"' | b'\\')) => {
@@ -221,20 +302,41 @@ impl Lexer<'_> {
                         _ => w.lit(b"\\", true),
                     }
                 }
-                Some(b'$') => self.dollar(w, true)?,
-                Some(b'`') => return invalid("command substitution is not supported"),
-                Some(c) => {
+                b'$' => {
+                    self.dollar(w, true)?;
+                    if self.joins_next_line {
+                        break;
+                    }
+                }
+                b'`' => return invalid("command substitution is not supported"),
+                c => {
                     self.pos += 1;
                     w.lit(&[c], true);
                 }
             }
         }
+        incomplete("unclosed double quote")
     }
 
-    /// Reads what follows a `$`. A `$` that starts no parameter is literal.
+    /// Reads a `$` and what follows. A `$` that starts no parameter is literal.
+    /// If the name may go on in the next line, nothing is taken.
     fn dollar(&mut self, w: &mut WordBuilder, quoted: bool) -> Result<(), SyntaxError> {
+        let start = self.pos;
+        let part = self.parameter(quoted);
+        if self.joins_next_line || matches!(part, Err(SyntaxError::Incomplete(_))) {
+            self.pos = start;
+            return part.map(drop);
+        }
+        match part? {
+            Some(param) => w.0.push(Part::Param { param, quoted }),
+            None => w.lit(b"$", quoted),
+        }
+        Ok(())
+    }
+
+    fn parameter(&mut self, quoted: bool) -> Result<Option<Param>, SyntaxError> {
         self.pos += 1;
-        let param = match self.peek() {
+        Ok(Some(match self.peek() {
             Some(b'(') => return invalid("command substitution and arithmetic are not supported"),
             Some(b'[') => return invalid("arithmetic (`$[`) is not supported"),
             Some(b'-') => return invalid("`$-` is not supported"),
@@ -262,18 +364,10 @@ impl Lexer<'_> {
                     self.pos += 1;
                     p
                 }
-                None => {
-                    w.lit(b"$", quoted);
-                    return Ok(());
-                }
+                None => return Ok(None),
             },
-            None => {
-                w.lit(b"$", quoted);
-                return Ok(());
-            }
-        };
-        w.0.push(Part::Param { param, quoted });
-        Ok(())
+            None => return Ok(None),
+        }))
     }
 }
 
@@ -368,6 +462,12 @@ impl WordBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn lex(src: &[u8]) -> Result<Vec<Token>, SyntaxError> {
+        let mut lexer = Lexer::default();
+        lexer.add(src)?;
+        Ok(lexer.toks)
+    }
 
     fn lit(s: &str, quoted: bool) -> Part {
         Part::Lit {
@@ -486,19 +586,37 @@ mod tests {
         }
     }
 
+    /// A small deterministic fuzz over the characters the lexer cares about.
+    /// Nothing may panic, and a command that arrives line by line must give the
+    /// same result as all at once.
     #[test]
-    fn arbitrary_bytes_never_panic() {
-        // A small deterministic fuzz over the characters the lexer cares about.
-        let alphabet = b" \t\n|&;<>()'\"\\$`{}#!?*[]~=a1\xff\xc3";
+    fn arbitrary_bytes_line_by_line() {
+        use crate::parser::{Source, parse};
+        let alphabet = b" \t\n\n\n|&;<>()'\"\\\\\\$`{}#!?*[]~=a1\xff\xc3";
         let mut seed: u32 = 1;
-        for _ in 0..20_000 {
-            let src: Vec<u8> = (0..12)
+        let mut finished = 0;
+        for _ in 0..100_000 {
+            let src: Vec<u8> = (0..14)
                 .map(|_| {
                     seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
                     alphabet[(seed >> 16) as usize % alphabet.len()]
                 })
                 .collect();
-            let _ = crate::parser::parse(&src);
+            let mut source = Source::default();
+            let mut so_far = Vec::new();
+            for line in src.split_inclusive(|&c| c == b'\n') {
+                so_far.extend_from_slice(line);
+                let result = source.add(line);
+                assert_eq!(result, parse(&so_far), "{}", so_far.escape_ascii());
+                if !matches!(result, Err(SyntaxError::Incomplete(_))) {
+                    finished += usize::from(so_far.len() > line.len());
+                    break; // the shell would start a new command here
+                }
+            }
         }
+        assert!(
+            finished > 1000,
+            "only {finished} commands had several lines"
+        );
     }
 }

@@ -451,6 +451,42 @@ fn background_and_wait() {
     ]);
 }
 
+/// From a file the shell reads more than one line at once, but the commands must
+/// not notice.
+#[test]
+fn commands_read_what_follows_them_in_a_file() {
+    let dir = Dir::new();
+    let long = "x".repeat(10_000);
+    for (script, stdout) in [
+        ("cat\none\ntwo".to_string(), "one\ntwo".to_string()),
+        (
+            "sh -c 'read a; echo \"<$a>\"'\none\necho b\ncat | cat\ntwo\n".into(),
+            "<one>\nb\ntwo\n".into(),
+        ),
+        (
+            format!("echo {long}\ncat\n{long}\n"),
+            format!("{long}\n{long}\n"),
+        ),
+        (
+            // It adds to the file that it is read from.
+            "echo 'echo c' >>script\necho b\n".into(),
+            "b\nc\n".into(),
+        ),
+        ("echo a\nexit 0\necho b\n".into(), "a\n".into()),
+        (
+            "echo 'a\nb' \\\n c; cat\nrest\n".into(),
+            "a\nb c\nrest\n".into(),
+        ),
+    ] {
+        dir.write("script", &script);
+        let mut cmd = dir.command(&[]);
+        cmd.stdin(fs::File::open(dir.path.join("script")).unwrap());
+        let out = cmd.output().unwrap();
+        let got = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(got, stdout, "{}", &script[..script.len().min(80)]);
+    }
+}
+
 #[test]
 fn background_commands_do_not_read_the_script() {
     let out = common::sh("cat &\nwait\necho a\n");
@@ -598,6 +634,45 @@ fn what_cannot_be_redirected_or_understood_is_refused() {
         "in\nin\n"
     );
     assert_eq!(dir.run(&["-c", "shift; echo no"]).stdout, "");
+}
+
+/// Compares the time for four times the input, not with a fixed limit. Linear
+/// growth gives a factor of about 4, and quadratic growth about 16.
+#[test]
+fn time_grows_in_proportion_to_the_input() {
+    type Generate = fn(usize) -> String;
+    let cases: [(&str, Generate); 6] = [
+        ("continued lines", |n| format!(": {}\n", "a \\\n".repeat(n))),
+        ("a quoted string", |n| {
+            format!(": '{}'\n", "some text\n".repeat(n))
+        }),
+        ("a double-quoted string", |n| {
+            format!(": \"{}\"\n", "some text\n".repeat(n))
+        }),
+        ("a long list", |n| format!("{}:\n", ": &&\n".repeat(n))),
+        ("a long pipeline refused at its end", |n| {
+            format!("{}| :\n", ": |\n".repeat(n))
+        }),
+        ("many commands", |n| ": a b\n".repeat(n)),
+    ];
+    let dir = Dir::new();
+    let time = |script: &str| {
+        dir.write("script", script);
+        let run = || {
+            let start = std::time::Instant::now();
+            dir.command(&["script"]).output().unwrap();
+            start.elapsed()
+        };
+        (0..5).map(|_| run()).min().unwrap()
+    };
+    for (name, generate) in cases {
+        let (small, large) = (time(&generate(4_000)), time(&generate(16_000)));
+        let factor = large.as_secs_f64() / small.as_secs_f64();
+        assert!(
+            factor < 9.0,
+            "{name}: {small:?}, then {large:?} for 4 times as much"
+        );
+    }
 }
 
 #[test]
