@@ -619,6 +619,7 @@ fn resume_in_a_subshell() {
     for (line, want) in [
         ("resume 1 | tail -1 && echo ok &\nwait", "3\nok\n"),
         ("! resume 1 | tail -1 &\nwait", "3\n"),
+        ("resume 1 | tail -1 && resume 1 | head -1 &\nwait", "3\n1\n"),
         ("eval 'resume 1 | tail -1' | cat", "3\n"),
         ("resume --partial 1 | tail -1 && echo ok &\nwait", "3\nok\n"),
     ] {
@@ -872,6 +873,10 @@ fn a_subshell_says_that_it_does_not_record() {
     let out = sh_recorded("seq 3 | tail -1\neval 'seq 9 | wc -l >/dev/null; peek 1' | cat\n");
     assert_eq!(out.stdout, "3\n");
     let message = "no pipeline has been recorded (pipelines in a subshell are not recorded)\n";
+    assert!(out.stderr.ends_with(message), "{}", out.stderr);
+    // Not even after `resume`, which leaves the recording for the next one.
+    let out = sh_recorded("seq 3 | tail -1\neval 'resume 1 | tail -1; peek 1' | cat\n");
+    assert_eq!(out.stdout, "3\n3\n");
     assert!(out.stderr.ends_with(message), "{}", out.stderr);
 }
 

@@ -103,7 +103,8 @@ impl Terminal {
     /// Hands the terminal from the shell to a job. Every stage does this for its
     /// job, and the shell as well, so all but the first are late. By then a stage
     /// that is a shell itself, as in `bash | tee log`, may have given the
-    /// terminal to a job of its own, and must not lose it again.
+    /// terminal to a job of its own, and should not lose it again. Between the
+    /// two calls that could still happen, but no system call does both.
     fn give_to(&self, pgid: Pid) {
         if tcgetpgrp(&self.fd) == Ok(self.pgid) {
             // Fails only if the whole group has already exited.
@@ -230,7 +231,7 @@ impl Shell {
             },
         };
         // Something that was refused is not a success, even with a `!`.
-        if p.negated && !self.abandoned {
+        if p.negated && !self.abandoned && !self.ending_by_failure {
             i32::from(status == 0)
         } else {
             status
@@ -413,9 +414,12 @@ impl Shell {
         drop(blocked);
         if self.subshell && stages.len() > 1 && !looks_back(&stages[0]) {
             // `flight` must not show an older pipeline in place of this one. Only
-            // now, because the pipeline may begin with `resume`.
-            self.flight.last = None;
+            // now, because the pipeline may begin with `resume`, which may also
+            // be used again.
             self.flight.skipped = true;
+            if !is_resume(&stages[0]) {
+                self.flight.last = None;
+            }
         }
 
         let relay_pid = relay.as_ref().map(|r| r.pid);
@@ -477,7 +481,6 @@ impl Shell {
 
     /// For `resume N | ...`, the stages up to N of the last recording.
     fn resume_base(&mut self, stages: &[Stage]) -> Result<Vec<flight::Stage>, String> {
-        let is_resume = |s: &Stage| s.argv.first().is_some_and(|a| a == b"resume");
         if stages.iter().skip(1).any(is_resume) {
             return Err("resume: must be the first stage of a pipeline".into());
         }
@@ -681,6 +684,10 @@ impl Shell {
             self.final_status(&job, job.state());
         }
     }
+}
+
+fn is_resume(stage: &Stage) -> bool {
+    stage.argv.first().is_some_and(|a| a == b"resume")
 }
 
 /// These show the last recording and do not replace it.

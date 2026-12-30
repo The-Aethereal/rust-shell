@@ -176,6 +176,8 @@ fn an_expansion_of_several_lines_is_refused_as_a_whole() {
     let mut p = Pty::start();
     p.line("echo ${x:-");
     p.expect("> ");
+    p.line("${HOME} echo n\"\"o");
+    p.expect("> ");
     p.line("echo n\"\"o");
     p.expect("> ");
     p.line("}");

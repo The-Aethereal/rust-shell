@@ -67,10 +67,16 @@ pub struct Lexer {
     joins_next_line: bool,
     /// There is no next line.
     at_end: bool,
-    /// Where a `${` starts whose body has a newline, and how far its `}` has been
-    /// looked for. It can only be refused, but not before its end is known, or
-    /// the lines after it would run as commands.
-    bad_brace: Option<(usize, usize)>,
+    /// A `${` whose body has a newline. It can only be refused, but not before
+    /// its end is known, or the lines after it would run as commands.
+    bad_brace: Option<BadBrace>,
+}
+
+struct BadBrace {
+    start: usize,
+    /// How far its `}` has been looked for, and how many are missing.
+    from: usize,
+    depth: usize,
 }
 
 #[derive(Default)]
@@ -349,15 +355,23 @@ impl Lexer {
     }
 
     fn refuse_brace(&mut self) -> Result<(), SyntaxError> {
-        let Some((start, from)) = self.bad_brace else {
+        let Some(brace) = &mut self.bad_brace else {
             return Ok(());
         };
-        let Some(len) = self.src[from..].iter().position(|&c| c == b'}') else {
-            self.bad_brace = Some((start, self.src.len()));
-            return incomplete("unclosed `${`");
-        };
-        let text = String::from_utf8_lossy(&self.src[start..=from + len]).replace('\n', " ");
-        invalid(format!("`{text}`: only `${{name}}` is supported"))
+        while let Some(c) = self.src.get(brace.from) {
+            brace.from += 1;
+            match c {
+                b'{' if self.src[..brace.from].ends_with(b"${") => brace.depth += 1,
+                b'}' => brace.depth -= 1,
+                _ => {}
+            }
+            if brace.depth == 0 {
+                let text = String::from_utf8_lossy(&self.src[brace.start..brace.from]);
+                let text = text.replace('\n', " ");
+                return invalid(format!("`{text}`: only `${{name}}` is supported"));
+            }
+        }
+        incomplete("unclosed `${`")
     }
 
     fn parameter(&mut self, quoted: bool) -> Result<Option<Param>, SyntaxError> {
@@ -372,7 +386,11 @@ impl Lexer {
                 self.pos += 1;
                 let body = self.eat_while(|c| c != b'}' && c != b'\n');
                 if self.peek() == Some(b'\n') {
-                    self.bad_brace = Some((start, self.pos));
+                    self.bad_brace = Some(BadBrace {
+                        start,
+                        from: self.pos,
+                        depth: 1,
+                    });
                     self.refuse_brace()?;
                 }
                 if self.peek().is_none() {
