@@ -612,6 +612,21 @@ fn a_limit_keeps_a_prefix() {
     r.assert_note("peek 2 is incomplete: stage 1's output was incomplete");
 }
 
+/// Everywhere but in the foreground, the pipeline is started by a copy of the
+/// shell, which must still find the recording.
+#[test]
+fn resume_in_a_subshell() {
+    for (line, want) in [
+        ("resume 1 | tail -1 && echo ok &\nwait", "3\nok\n"),
+        ("! resume 1 | tail -1 &\nwait", "3\n"),
+        ("eval 'resume 1 | tail -1' | cat", "3\n"),
+        ("resume --partial 1 | tail -1 && echo ok &\nwait", "3\nok\n"),
+    ] {
+        let out = sh_recorded(&format!("seq 3 | cat >/dev/null\n{line}\n"));
+        assert_eq!((&*out.stdout, &*out.stderr), (want, ""), "{line}");
+    }
+}
+
 /// The shell cannot see this `resume` before it starts the pipeline.
 #[test]
 fn a_hidden_resume_refuses_incomplete_data_too() {

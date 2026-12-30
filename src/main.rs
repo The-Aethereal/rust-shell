@@ -159,6 +159,7 @@ impl Shell {
         while self.exit.is_none() {
             if source.text().is_empty() && !nested {
                 self.abandoned = false;
+                self.ending_by_failure = false;
                 self.report_jobs();
             }
             let Some(line) = input.next_line(self, source.text()) else {

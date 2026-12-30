@@ -170,6 +170,20 @@ fn ctrl_c_ends_a_sourced_file_and_the_line() {
     assert_eq!(p.run("echo $?"), "130\n<0>");
 }
 
+/// Its lines must not run as commands of their own.
+#[test]
+fn an_expansion_of_several_lines_is_refused_as_a_whole() {
+    let mut p = Pty::start();
+    p.line("echo ${x:-");
+    p.expect("> ");
+    p.line("echo n\"\"o");
+    p.expect("> ");
+    p.line("}");
+    p.expect("only `${name}` is supported");
+    let out = p.expect("$ ");
+    assert!(!out.contains("no"), "{out}");
+}
+
 /// A script stops there, but at a prompt the user can go on.
 #[test]
 fn an_error_in_a_sourced_file_does_not_end_the_shell() {
@@ -187,6 +201,7 @@ fn an_error_in_a_sourced_file_does_not_end_the_shell() {
         ),
         (". ./nosuch", "./nosuch: No such file or directory"),
         ("umask zz", "umask: zz: not an octal mask"),
+        ("! umask zz", "umask: zz: not an octal mask"),
     ] {
         p.line(&format!("{line}; echo n\"\"o"));
         p.expect("\r\n"); // the end of the echoed line

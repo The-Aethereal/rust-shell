@@ -49,6 +49,8 @@ pub struct Shell {
     /// Set by a special builtin that failed. That ends a script, unless the
     /// builtin was run by `command`.
     pub special_failed: bool,
+    /// The script or line is ending because of such a failure.
+    pub ending_by_failure: bool,
 }
 
 /// The terminal and how the shell wants it configured.
@@ -98,9 +100,15 @@ impl Terminal {
         let _ = tcsetpgrp(&self.fd, self.previous);
     }
 
+    /// Hands the terminal from the shell to a job. Every stage does this for its
+    /// job, and the shell as well, so all but the first are late. By then a stage
+    /// that is a shell itself, as in `bash | tee log`, may have given the
+    /// terminal to a job of its own, and must not lose it again.
     fn give_to(&self, pgid: Pid) {
-        // Fails only if the whole group has already exited.
-        let _ = tcsetpgrp(&self.fd, pgid);
+        if tcgetpgrp(&self.fd) == Ok(self.pgid) {
+            // Fails only if the whole group has already exited.
+            let _ = tcsetpgrp(&self.fd, pgid);
+        }
     }
 
     /// Takes the terminal back after a job ends or stops, and returns the
@@ -160,6 +168,7 @@ impl Shell {
             nesting: 0,
             abandoned: false,
             special_failed: false,
+            ending_by_failure: false,
         }
     }
 
@@ -212,7 +221,7 @@ impl Shell {
     fn run_pipeline(&mut self, p: &Pipeline) -> i32 {
         let stages = self.expand(p);
         let status = match stages.as_slice() {
-            [only] if only.argv.is_empty() || builtins::handles(&only.argv) => {
+            [only] if only.argv.is_empty() || builtins::handles(&self.env, &only.argv) => {
                 self.run_in_shell(only)
             }
             _ => match self.launch(&stages, &p.text, false) {
@@ -220,7 +229,8 @@ impl Shell {
                 Err(status) => status,
             },
         };
-        if p.negated {
+        // Something that was refused is not a success, even with a `!`.
+        if p.negated && !self.abandoned {
             i32::from(status == 0)
         } else {
             status
@@ -268,6 +278,7 @@ impl Shell {
         let Some(fds) = Fds::open(&self.env, &stage.cmd.redirs) else {
             // POSIX: for a special builtin this error ends a script.
             if stage.is_special() {
+                self.ending_by_failure = true;
                 self.give_up();
                 return 2;
             }
@@ -282,7 +293,13 @@ impl Shell {
         self.assign(stage.cmd, true);
         let status = builtins::run(self, &stage.argv, &fds);
         if std::mem::take(&mut self.special_failed) && stage.is_special() {
+            self.ending_by_failure = true;
             self.give_up();
+        }
+        if stage.by_command && std::mem::take(&mut self.ending_by_failure) {
+            // It failed in a file or string that `command` runs, and ends there.
+            self.exit = None;
+            self.abandoned = false;
         }
         // POSIX: assignments before a special builtin stay in effect.
         if !stage.is_special() {
@@ -360,11 +377,6 @@ impl Shell {
             warn(&msg);
             2
         })?;
-        if self.subshell && stages.len() > 1 && !looks_back(&stages[0]) {
-            // `flight` must not show an older pipeline in place of this one.
-            self.flight.last = None;
-            self.flight.skipped = true;
-        }
         let output = output_file(&self.env, stages);
         let (mut plumbing, relay) = self.connect(stages, !base.is_empty(), epoch);
 
@@ -399,6 +411,12 @@ impl Shell {
             }
         }
         drop(blocked);
+        if self.subshell && stages.len() > 1 && !looks_back(&stages[0]) {
+            // `flight` must not show an older pipeline in place of this one. Only
+            // now, because the pipeline may begin with `resume`.
+            self.flight.last = None;
+            self.flight.skipped = true;
+        }
 
         let relay_pid = relay.as_ref().map(|r| r.pid);
         let recording = relay.map(|relay| {
@@ -530,7 +548,7 @@ impl Shell {
         if stage.argv.is_empty() {
             sys::exit_now(0)
         }
-        if builtins::handles(&stage.argv) {
+        if builtins::handles(&self.env, &stage.argv) {
             let status = builtins::run(self, &stage.argv, &Fds::default());
             sys::exit_now(self.exit.unwrap_or(status));
         }

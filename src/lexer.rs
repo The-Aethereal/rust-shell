@@ -67,6 +67,10 @@ pub struct Lexer {
     joins_next_line: bool,
     /// There is no next line.
     at_end: bool,
+    /// Where a `${` starts whose body has a newline, and how far its `}` has been
+    /// looked for. It can only be refused, but not before its end is known, or
+    /// the lines after it would run as commands.
+    bad_brace: Option<(usize, usize)>,
 }
 
 #[derive(Default)]
@@ -110,6 +114,9 @@ impl Lexer {
     }
 
     fn run(&mut self) -> Result<(), SyntaxError> {
+        if self.bad_brace.is_some() {
+            return self.refuse_brace();
+        }
         loop {
             if self.word.is_none() {
                 self.skip_blanks();
@@ -341,7 +348,20 @@ impl Lexer {
         Ok(())
     }
 
+    fn refuse_brace(&mut self) -> Result<(), SyntaxError> {
+        let Some((start, from)) = self.bad_brace else {
+            return Ok(());
+        };
+        let Some(len) = self.src[from..].iter().position(|&c| c == b'}') else {
+            self.bad_brace = Some((start, self.src.len()));
+            return incomplete("unclosed `${`");
+        };
+        let text = String::from_utf8_lossy(&self.src[start..=from + len]).replace('\n', " ");
+        invalid(format!("`{text}`: only `${{name}}` is supported"))
+    }
+
     fn parameter(&mut self, quoted: bool) -> Result<Option<Param>, SyntaxError> {
+        let start = self.pos;
         self.pos += 1;
         Ok(Some(match self.peek() {
             Some(b'(') => return invalid("command substitution and arithmetic are not supported"),
@@ -352,7 +372,8 @@ impl Lexer {
                 self.pos += 1;
                 let body = self.eat_while(|c| c != b'}' && c != b'\n');
                 if self.peek() == Some(b'\n') {
-                    return invalid("unclosed `${`"); // no name has a newline
+                    self.bad_brace = Some((start, self.pos));
+                    self.refuse_brace()?;
                 }
                 if self.peek().is_none() {
                     return incomplete("unclosed `${`");

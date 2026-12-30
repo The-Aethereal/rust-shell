@@ -314,21 +314,24 @@ fn check_braces(w: &Word) -> Result<(), SyntaxError> {
     struct Brace {
         comma: bool,
         inside: Vec<u8>,
+        /// How many parts before it were quoted or parameters.
+        special: usize,
     }
     let mut open: Vec<Brace> = Vec::new();
+    let mut special = 0;
     for part in &w.0 {
         let Part::Lit {
             text,
             quoted: false,
         } = part
         else {
-            open.iter_mut().for_each(|b| b.inside.push(b'"')); // no range
+            special += 1;
             continue;
         };
         for &c in text {
             if c == b'}'
                 && let Some(b) = open.pop()
-                && (b.comma || is_range(&b.inside))
+                && (b.comma || (b.special == special && is_range(&b.inside)))
             {
                 let msg = "brace expansion is not supported (quote the `{`)";
                 return Err(SyntaxError::Invalid(msg.into()));
@@ -338,7 +341,10 @@ fn check_braces(w: &Word) -> Result<(), SyntaxError> {
                 b.inside.push(c);
             }
             if c == b'{' {
-                open.push(Brace::default());
+                open.push(Brace {
+                    special,
+                    ..Brace::default()
+                });
             }
         }
     }
@@ -451,6 +457,8 @@ mod tests {
             "a }b,c{",
             "a {1.3}",
             "a {foo..bar}",
+            "a {1..'3'}",
+            "a {1..$x}",
             "a {1..b}",
             "a {b,c",
             "a {{b}}",

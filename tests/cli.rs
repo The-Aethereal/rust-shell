@@ -295,9 +295,10 @@ fn kill_sends_signals_to_processes_and_jobs() {
         ("sleep 30 & kill -0 $! && kill -- $! && echo a; wait", "a\n"),
         // What the builtin does not know goes to the program.
         (
-            "kill -l 15; sleep 30 & kill -s term $!; wait $!; echo $?",
-            "TERM\n143\n",
+            "sleep 30 & PATH=/nosuch; kill $!; wait $!; echo $?",
+            "143\n",
         ),
+        ("sleep 30 & kill -s term $!; wait $!; echo $?", "143\n"),
         ("sleep 30 & kill -s term %1; wait $!; echo $?", "143\n"),
         (
             "sleep 30 & sleep 31 & kill %sleep 2>f; kill %1 %2; grep -c ambiguous f",
@@ -536,7 +537,7 @@ fn unsupported_syntax_is_refused() {
         ("while true; do ls; done", "`while`"),
         ("select x in a; do ls; done", "`select`"),
         ("coproc ls", "`coproc`"),
-        ("echo ${x\n}", "unclosed `${`"),
+        ("echo ${x:-a\nb}", "only `${name}`"),
         ("case a in a) ls;; esac", "not supported"),
         ("{ ls; }", "`{`"),
         ("(ls)", "subshells"),
@@ -609,7 +610,6 @@ fn what_cannot_be_redirected_or_understood_is_refused() {
         (". ./nosuch; echo no", "./nosuch: No such file or directory"),
         ("command -p set -e; echo no", "usage: command"),
         (". ./s argument; echo no", "arguments are not supported"),
-        ("shift x; echo no", "usage: shift"),
         ("umask 022 x; echo no", "usage: umask"),
     ] {
         let out = dir.run(&["-c", script]);
@@ -632,7 +632,7 @@ fn what_cannot_be_redirected_or_understood_is_refused() {
 #[test]
 fn time_grows_in_proportion_to_the_input() {
     type Generate = fn(usize) -> String;
-    let cases: [(&str, Generate); 8] = [
+    let cases: [(&str, Generate); 9] = [
         ("continued lines", |n| format!(": {}\n", "a \\\n".repeat(n))),
         ("a quoted string", |n| {
             format!(": '{}'\n", "some text\n".repeat(n))
@@ -649,6 +649,9 @@ fn time_grows_in_proportion_to_the_input() {
         }),
         ("an unclosed brace", |n| {
             format!(": ${{x\n{}", ": a\n".repeat(n))
+        }),
+        ("open braces in a word", |n| {
+            format!(": {}\n", "{$x".repeat(n))
         }),
         ("many commands", |n| ": a b\n".repeat(n)),
     ];

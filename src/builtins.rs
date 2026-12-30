@@ -1,7 +1,7 @@
 //! Commands implemented by the shell itself.
 
 use crate::ast::Bytes;
-use crate::env::split_assignment;
+use crate::env::{Env, split_assignment};
 use crate::exec::{Shell, find_command};
 use crate::flight::{self, Stage};
 use crate::jobs::State;
@@ -195,18 +195,29 @@ fn type_(sh: &mut Shell, args: &[Bytes], io: &Fds) -> i32 {
 /// `command NAME ...` never gets here: there are no functions to skip, so the
 /// executor drops the word `command` and runs the rest.
 fn command(sh: &mut Shell, args: &[Bytes], io: &Fds) -> i32 {
+    let names = |rest: &[Bytes]| {
+        rest.strip_prefix(&[b"--".to_vec()])
+            .unwrap_or(rest)
+            .to_vec()
+    };
     match args {
         [] => 0,
-        [flag, name] if flag == b"-v" => {
-            if find(name).is_some() {
-                print(io, "command", [name.as_slice(), b"\n"].concat())
-            } else if let Ok(path) = find_command(&sh.env, name) {
-                print(io, "command", [path.as_slice(), b"\n"].concat())
-            } else {
-                127
+        [end] if end == b"--" => 0,
+        [flag, rest @ ..] if flag == b"-v" => {
+            let mut status = if rest.is_empty() { 0 } else { 127 };
+            for name in names(rest) {
+                let path = if find(&name).is_some() {
+                    name
+                } else if let Ok(path) = find_command(&sh.env, &name) {
+                    path
+                } else {
+                    continue;
+                };
+                status = print(io, "command", [path.as_slice(), b"\n"].concat());
             }
+            status
         }
-        [flag, names @ ..] if flag == b"-V" => type_(sh, names, io),
+        [flag, rest @ ..] if flag == b"-V" => type_(sh, &names(rest), io),
         _ => refuse(
             sh,
             io,
@@ -261,7 +272,7 @@ fn shift(sh: &mut Shell, args: &[Bytes], io: &Fds) -> i32 {
             0
         }
         Some(_) => fail_special(sh, io, "shift: there are not that many arguments"),
-        None => refuse(sh, io, "usage: shift [N]"),
+        None => fail_special(sh, io, "usage: shift [N]"),
     }
 }
 
@@ -480,12 +491,15 @@ fn resume_job(sh: &mut Shell, args: &[Bytes], io: &Fds, name: &str, foreground: 
     sh.continue_job(id, foreground)
 }
 
-/// Whether the shell runs this command itself. `kill` is only needed for jobs.
-/// Without one, the program of that name knows more signals and options.
-pub fn handles(argv: &[Bytes]) -> bool {
+/// Whether the shell runs this command itself. Its own `kill` is there for jobs.
+/// Otherwise the program is used, which knows more signals and options, unless
+/// the system has none.
+pub fn handles(env: &Env, argv: &[Bytes]) -> bool {
     let job = |a: &Bytes| a.starts_with(b"%");
-    argv.first()
-        .is_some_and(|name| find(name).is_some() && (name != b"kill" || argv.iter().any(job)))
+    argv.first().is_some_and(|name| {
+        let program = || name == b"kill" && find_command(env, name).is_ok();
+        find(name).is_some() && (argv.iter().any(job) || !program())
+    })
 }
 
 /// `kill [-s NAME | -NAME | -NUMBER] TARGET...`, where a target is a job, as in
