@@ -55,23 +55,30 @@ fn console_blocks_are_real() {
         .map(|rest| rest.split("```").next().unwrap())
         .collect();
     assert!(!blocks.is_empty());
-    for block in blocks {
-        let home = tempfile::tempdir().unwrap();
-        let demo = concat!(env!("CARGO_MANIFEST_DIR"), "/demo");
-        std::os::unix::fs::symlink(demo, home.path().join("demo")).unwrap();
-        let mut pty = Pty::start_in(home, &[]);
-        for (command, expected) in session(block) {
-            pty.line(&command);
-            pty.expect("\r\n"); // the end of the echoed line
-            if expected.lines().any(|l| l == "^Z") {
-                let stages: Vec<&str> = command.split(" | ").collect();
-                pty.await_foreground(&stages);
-                pty.send("\x1a");
-            }
-            // The line editor sends this code just before every prompt.
-            let out = pty.expect("\x1b[?2004h");
-            pty.expect("$ ");
-            assert_eq!(mask(&out), mask(&expected), "$ {command}\n{out}");
+    // Side by side, because the examples contain real delays.
+    std::thread::scope(|s| {
+        for block in blocks {
+            s.spawn(|| run(block));
         }
+    });
+}
+
+fn run(block: &str) {
+    let home = tempfile::tempdir().unwrap();
+    let demo = concat!(env!("CARGO_MANIFEST_DIR"), "/demo");
+    std::os::unix::fs::symlink(demo, home.path().join("demo")).unwrap();
+    let mut pty = Pty::start_in(home, &[]);
+    for (command, expected) in session(block) {
+        pty.line(&command);
+        pty.expect("\r\n"); // the end of the echoed line
+        if expected.lines().any(|l| l == "^Z") {
+            let stages: Vec<&str> = command.split(" | ").collect();
+            pty.await_foreground(&stages);
+            pty.send("\x1a");
+        }
+        // The line editor sends this code just before every prompt.
+        let out = pty.expect("\x1b[?2004h");
+        pty.expect("$ ");
+        assert_eq!(mask(&out), mask(&expected), "$ {command}\n{out}");
     }
 }
