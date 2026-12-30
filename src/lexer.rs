@@ -65,6 +65,8 @@ pub struct Lexer {
     /// The last bytes alone cannot tell: in `\\` the second backslash is
     /// itself escaped, and in a comment a backslash means nothing.
     joins_next_line: bool,
+    /// There is no next line.
+    at_end: bool,
 }
 
 #[derive(Default)]
@@ -103,6 +105,7 @@ impl Lexer {
     /// the very end continues nothing.
     pub fn finish(&mut self) -> Result<(), SyntaxError> {
         self.joins_next_line = false;
+        self.at_end = true;
         self.run()
     }
 
@@ -166,7 +169,7 @@ impl Lexer {
     fn peek(&mut self) -> Option<u8> {
         while self.src[self.pos..].starts_with(b"\\\n") {
             self.pos += 2;
-            self.joins_next_line = self.pos == self.src.len();
+            self.joins_next_line = self.pos == self.src.len() && !self.at_end;
         }
         self.src.get(self.pos).copied()
     }
@@ -588,20 +591,24 @@ mod tests {
 
     /// A small deterministic fuzz over the characters the lexer cares about.
     /// Nothing may panic, and a command that arrives line by line must give the
-    /// same result as all at once.
+    /// same result as all at once. If the input ends before the command does,
+    /// escaped newlines at its end must make no difference.
     #[test]
     fn arbitrary_bytes_line_by_line() {
         use crate::parser::{Source, parse};
         let alphabet = b" \t\n\n\n|&;<>()'\"\\\\\\$`{}#!?*[]~=a1\xff\xc3";
         let mut seed: u32 = 1;
-        let mut finished = 0;
+        let (mut finished, mut unfinished) = (0, 0);
         for _ in 0..100_000 {
-            let src: Vec<u8> = (0..14)
+            let mut src: Vec<u8> = (0..14)
                 .map(|_| {
                     seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
                     alphabet[(seed >> 16) as usize % alphabet.len()]
                 })
                 .collect();
+            if seed & 0x10000 == 0 {
+                src.extend(b"\\\n"); // where most can go wrong
+            }
             let mut source = Source::default();
             let mut so_far = Vec::new();
             for line in src.split_inclusive(|&c| c == b'\n') {
@@ -610,13 +617,30 @@ mod tests {
                 assert_eq!(result, parse(&so_far), "{}", so_far.escape_ascii());
                 if !matches!(result, Err(SyntaxError::Incomplete(_))) {
                     finished += usize::from(so_far.len() > line.len());
+                    so_far.clear();
                     break; // the shell would start a new command here
                 }
+            }
+            if !so_far.is_empty() {
+                let mut text = so_far.as_slice();
+                let mut want = parse(text);
+                while let Err(SyntaxError::Incomplete(_)) = want
+                    && let Some(rest) = text.strip_suffix(b"\\\n")
+                {
+                    text = rest;
+                    want = parse(text);
+                }
+                // Only the text shown to the user has the escaped newlines.
+                let show = |r| format!("{r:?}").replace(r"\\\n", "");
+                let last = show(source.finish());
+                assert_eq!(last, show(want), "{}", so_far.escape_ascii());
+                unfinished += 1;
             }
         }
         assert!(
             finished > 1000,
             "only {finished} commands had several lines"
         );
+        assert!(unfinished > 1000, "only {unfinished} were not finished");
     }
 }
