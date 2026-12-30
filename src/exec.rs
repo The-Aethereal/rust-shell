@@ -32,7 +32,8 @@ pub struct Shell {
     pub term: Option<Terminal>,
     /// Set by `exit`.
     pub exit: Option<i32>,
-    /// The current line started with a space: do not record it.
+    /// Do not record: the current line started with a space, or this is a
+    /// subshell.
     pub private: bool,
     pub history: Vec<String>,
     /// The user was told about stopped jobs, so the next `exit` goes through.
@@ -454,7 +455,9 @@ impl Shell {
                 let _ = sys::dup_onto(null, 0);
             }
         }
-        self.flight.enabled = false;
+        // Nobody could ask a subshell for a recording. Whether the recorder is on
+        // stays as it is, because `flight | cat` reports it.
+        self.private = true;
     }
 
     /// Runs one pipeline stage in its own process.

@@ -301,6 +301,9 @@ fn run(mut args: Vec<Bytes>) -> i32 {
     // An ignored SIGCHLD is inherited across exec, and makes the kernel discard
     // the exit statuses that a shell depends on.
     sys::set_default(Signal::SIGCHLD);
+    // Under `ulimit -f` this would kill the shell when it writes to a recording,
+    // the history or a file of `echo`. The write now fails with EFBIG instead.
+    sys::ignore(Signal::SIGXFSZ);
     let mut sh = Shell::new(Env::from_process(args));
     // POSIX: not taken from the environment. It must have a value, or restoring
     // it with `IFS=$old` would turn field splitting off.
