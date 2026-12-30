@@ -7,9 +7,10 @@ use rustyline::highlight::Highlighter;
 use rustyline::hint::Hinter;
 use rustyline::history::FileHistory;
 use rustyline::validate::Validator;
-use rustyline::{CompletionType, Config, Context, Editor, Helper};
+use rustyline::{Behavior, CompletionType, Config, Context, Editor, Helper};
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
+use std::io::IsTerminal;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -29,7 +30,13 @@ pub struct LineEditor {
 
 impl LineEditor {
     pub fn new(history: Option<PathBuf>) -> rustyline::Result<LineEditor> {
+        let behavior = if std::io::stdout().is_terminal() {
+            Behavior::Stdio
+        } else {
+            Behavior::PreferTerm // the prompt goes to /dev/tty
+        };
         let config = Config::builder()
+            .behavior(behavior)
             .completion_type(CompletionType::List)
             .max_history_size(10_000)?
             .build();

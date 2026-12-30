@@ -8,13 +8,15 @@ use crate::jobs::State;
 use crate::redirect::Fds;
 use crate::sys;
 use nix::errno::Errno;
+use nix::sys::signal::{self, Signal};
+use nix::unistd::Pid;
 use std::ffi::OsStr;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::FileExt;
 
 type Builtin = fn(&mut Shell, &[Bytes], &Fds) -> i32;
 
-const BUILTINS: [(&str, Builtin); 22] = [
+const BUILTINS: [(&str, Builtin); 24] = [
     (".", source),
     (":", |_, _, _| 0),
     ("bg", bg),
@@ -26,8 +28,10 @@ const BUILTINS: [(&str, Builtin); 22] = [
     ("export", export),
     ("fg", fg),
     ("flight", flight),
+    ("help", |_, _, io| print(io, "help", crate::HELP)),
     ("history", history),
     ("jobs", jobs),
+    ("kill", kill),
     ("peek", peek),
     ("pwd", pwd),
     ("resume", resume),
@@ -432,7 +436,7 @@ fn jobs(sh: &mut Shell, args: &[Bytes], io: &Fds) -> i32 {
     while sh.jobs.collect(false, control) == Ok(true) {}
     let list = &sh.jobs.list;
     let lines: String = list.iter().map(|j| sh.jobs.describe(j, long)).collect();
-    sh.jobs.forget_reported();
+    sh.forget_reported();
     print(io, "jobs", lines)
 }
 
@@ -467,6 +471,80 @@ fn resume_job(sh: &mut Shell, args: &[Bytes], io: &Fds, name: &str, foreground: 
     };
     print(io, name, line);
     sh.continue_job(id, foreground)
+}
+
+/// `kill [-s NAME | -NAME | -NUMBER] TARGET...`, built in so that a target can
+/// be a job, as in `kill %1`.
+fn kill(sh: &mut Shell, args: &[Bytes], io: &Fds) -> i32 {
+    let words: Vec<_> = args.iter().map(|a| text(a)).collect();
+    let words: Vec<&str> = words.iter().map(AsRef::as_ref).collect();
+    if words == ["-l"] {
+        let names: Vec<&str> = Signal::iterator().map(|s| &s.as_str()[3..]).collect();
+        return print(io, "kill", names.join(" ") + "\n");
+    }
+    let (name, targets) = match words.as_slice() {
+        ["-s", name, rest @ ..] => (*name, rest),
+        ["--", ..] => ("TERM", words.as_slice()),
+        [flag, rest @ ..] if flag.starts_with('-') => (&flag[1..], rest),
+        rest => ("TERM", rest),
+    };
+    let targets = targets.strip_prefix(&["--"]).unwrap_or(targets);
+    if targets.is_empty() {
+        return usage(io, "kill [-SIGNAL] PID or %JOB ...");
+    }
+    let Some(signal) = parse_signal(name) else {
+        io.error(&format!("kill: {name}: unknown signal"));
+        return 2;
+    };
+    let mut status = 0;
+    for target in targets {
+        if let Err(why) = kill_one(sh, target, signal) {
+            status = fail(io, &format!("kill: {target}: {why}"));
+        }
+    }
+    status
+}
+
+/// Accepts `9`, `KILL` and `SIGKILL`. `Some(None)` is 0, which only checks
+/// whether the process exists.
+fn parse_signal(name: &str) -> Option<Option<Signal>> {
+    if name == "0" {
+        return Some(None);
+    }
+    let found = match name.parse::<i32>() {
+        Ok(number) => Signal::try_from(number),
+        Err(_) => format!("SIG{}", name.trim_start_matches("SIG")).parse(),
+    };
+    found.ok().map(Some)
+}
+
+fn kill_one(sh: &Shell, target: &str, signal: Option<Signal>) -> Result<(), String> {
+    let send = |pid, signal| signal::kill(Pid::from_raw(pid), signal).map_err(sys::reason);
+    if !target.starts_with('%') {
+        let pid = target.parse().map_err(|_| "not a process ID or %job")?;
+        return send(pid, signal);
+    }
+    let id = sh.jobs.find(Some(target)).map_err(|_| "no such job")?;
+    let job = sh.jobs.get(id).ok_or("no such job")?;
+    // With job control, a negative number means the whole process group.
+    let pids: Vec<i32> = match job.pgid {
+        Some(group) => vec![-group.as_raw()],
+        None => {
+            let alive = job.procs.iter().filter(|p| !p.state.is_done());
+            alive.map(|p| p.pid.as_raw()).collect()
+        }
+    };
+    if job.state().is_done() || pids.is_empty() {
+        return Err("job has already finished".into());
+    }
+    for pid in pids {
+        send(pid, signal)?;
+        // A stopped process would only find out after `fg`.
+        if matches!(signal, Some(Signal::SIGTERM | Signal::SIGHUP)) {
+            send(pid, Some(Signal::SIGCONT))?;
+        }
+    }
+    Ok(())
 }
 
 /// `wait` waits for every running job; `wait PID` or `wait %N` for one, whose
@@ -697,6 +775,17 @@ mod tests {
         assert!(!names().any(|n| is_missing(n.as_bytes())));
         assert!(find(b"cd").is_some());
         assert!(find(b"ls").is_none());
+    }
+
+    #[test]
+    fn signals_by_name_and_number() {
+        for name in ["9", "KILL", "SIGKILL"] {
+            assert_eq!(parse_signal(name), Some(Some(Signal::SIGKILL)), "{name}");
+        }
+        assert_eq!(parse_signal("0"), Some(None));
+        for name in ["", "-9", "99", "NOPE"] {
+            assert_eq!(parse_signal(name), None, "{name}");
+        }
     }
 
     #[test]

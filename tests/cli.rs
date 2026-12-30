@@ -265,6 +265,58 @@ fn quoted_at_without_arguments_is_no_argument() {
     check(&[("sh -c 'echo $#' sh \"$@\"", "0\n")]);
 }
 
+/// What terminals, editors and `ssh` pass to a shell.
+#[test]
+fn options_that_other_programs_use() {
+    let dir = Dir::new();
+    let script = "echo $0 $# $1";
+    for flags in [
+        &["-lc"][..],
+        &["-l", "-i", "-c"],
+        &["--login", "-c"],
+        &["-ic"],
+        &["-c", "--"],
+    ] {
+        let args = [flags, &[script, "name", "-x"]].concat();
+        assert_eq!(dir.run(&args).stdout, "name 1 -x\n", "{flags:?}");
+    }
+    dir.write("file", script);
+    assert_eq!(dir.run(&["-l", "file", "-c"]).stdout, "file 1 -c\n");
+    for flags in [&["-s", "a"][..], &["-ls", "a"], &["-l", "-s", "--", "a"]] {
+        let out = run_command(dir.command(flags), b"echo $# $1\n");
+        assert_eq!(out.stdout, "1 a\n", "{flags:?}");
+    }
+    // These would change what a script means.
+    for flag in ["-e", "-x", "-ec", "-lu", "--posix"] {
+        let out = dir.run(&[flag, script]);
+        assert_eq!((out.stdout.as_str(), out.status), ("", 2), "{flag}");
+        assert!(out.stderr.contains("unknown option"), "{flag}");
+    }
+}
+
+#[test]
+fn kill_sends_signals_to_processes_and_jobs() {
+    check(&[
+        ("sleep 30 & kill $!; wait $!; echo $?", "143\n"),
+        ("sleep 30 & kill -9 $!; wait $!; echo $?", "137\n"),
+        (
+            "sleep 30 & kill -s INT 1 $! 2>f || kill -KILL $!; wait; grep -c 'kill: 1: ' f",
+            "1\n",
+        ),
+        (
+            "sleep 30 | sleep 31 & kill -SIGKILL %1; wait %1; echo $?",
+            "137\n",
+        ),
+        ("sleep 30 & kill -0 $! && kill -- $! && echo a; wait", "a\n"),
+        ("kill -l | grep -c 'INT.*KILL'", "1\n"),
+        (
+            "kill 2>f || kill %1 2>>f || kill x 2>>f || kill -NO 1 2>>f || grep -c . f",
+            "4\n",
+        ),
+        ("true & wait; kill %1 2>f; grep -c 'no such job' f", "1\n"),
+    ]);
+}
+
 #[test]
 fn status_of_the_shell() {
     let dir = Dir::new();

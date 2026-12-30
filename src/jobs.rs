@@ -181,6 +181,9 @@ pub struct Jobs {
 impl Jobs {
     /// Adds a job under the lowest free number and returns that number.
     pub fn add(&mut self, mut job: Job) -> usize {
+        // The relay is alive, so a failure noted under its pid belongs to an
+        // older one that nobody asked about.
+        self.failed_relays.retain(|pid| Some(*pid) != job.relay);
         // The list is sorted by number, so the first gap is where they differ.
         let gap = self.list.iter().zip(1..).position(|(j, id)| j.id != id);
         let index = gap.unwrap_or(self.list.len());
@@ -289,10 +292,10 @@ impl Jobs {
         failed.map(|i| self.failed_relays.swap_remove(i)).is_some()
     }
 
-    /// Drops finished jobs once the user has been told about them.
-    pub fn forget_reported(&mut self) {
-        self.list.retain(|j| !j.state().is_done());
+    /// Takes out the finished jobs once the user has been told about them.
+    pub fn take_reported(&mut self) -> Vec<Job> {
         self.list.iter_mut().for_each(|j| j.news = false);
+        self.list.extract_if(.., |j| j.state().is_done()).collect()
     }
 
     /// One line of `jobs` output.
@@ -350,6 +353,17 @@ mod tests {
         assert_eq!(job("", &[Exited(1), Exited(0)]).state(), Exited(0));
         assert_eq!(job("", &[Exited(0), Killed(9)]).state(), Killed(9));
         assert_eq!(Killed(9).code(), 137);
+    }
+
+    #[test]
+    fn a_reused_relay_pid_does_not_inherit_a_failure() {
+        let pid = Pid::from_raw(1);
+        let mut jobs = Jobs::default();
+        jobs.failed_relays.push(pid);
+        let mut next = job("a | b", &[State::Exited(0)]);
+        next.relay = Some(pid);
+        jobs.add(next);
+        assert!(!jobs.reap_relay(pid));
     }
 
     #[test]
