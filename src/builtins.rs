@@ -496,6 +496,8 @@ fn kill(sh: &mut Shell, args: &[Bytes], io: &Fds) -> i32 {
         io.error(&format!("kill: {name}: unknown signal"));
         return 2;
     };
+    let control = sh.term.is_some();
+    while sh.jobs.collect(false, control) == Ok(true) {} // know who has ended
     let mut status = 0;
     for target in targets {
         if let Err(why) = kill_one(sh, target, signal) {
@@ -539,9 +541,10 @@ fn kill_one(sh: &Shell, target: &str, signal: Option<Signal>) -> Result<(), Stri
     }
     for pid in pids {
         send(pid, signal)?;
-        // A stopped process would only find out after `fg`.
+        // On Linux a stopped process would only find out after `fg`. On macOS it
+        // may be gone by now, which is an error for `kill` but not for the user.
         if matches!(signal, Some(Signal::SIGTERM | Signal::SIGHUP)) {
-            send(pid, Some(Signal::SIGCONT))?;
+            let _ = send(pid, Some(Signal::SIGCONT));
         }
     }
     Ok(())
