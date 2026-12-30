@@ -57,15 +57,15 @@ When you use something from the first two lines, pitot says so and does not run 
 
 | | | Where to check |
 |---|---|---|
-| **Behaves like `sh`** | 334 scripts give the same output, exit status and files as dash, with the recorder off and on | [`compare_sh.rs`](tests/compare_sh.rs) |
-| **Tested where it is hard** | 38 tests drive the shell on a real pseudo-terminal: Ctrl-C, Ctrl-Z, terminal handoff, raw mode, zombies | [`interactive.rs`](tests/interactive.rs) |
-| **Honest about its data** | 46 tests for the recorder, several of which try to make it present partial data as complete | [`recorder.rs`](tests/recorder.rs) |
+| **Behaves like `sh`** | 380 scripts give the same output, exit status and files as dash, with the recorder off and on | [`compare_sh.rs`](tests/compare_sh.rs) |
+| **Tested where it is hard** | 50 tests drive the shell on a real pseudo-terminal: Ctrl-C, Ctrl-Z, terminal handoff, raw mode, zombies | [`interactive.rs`](tests/interactive.rs) |
+| **Honest about its data** | 52 tests for the recorder, several of which try to make it present partial data as complete | [`recorder.rs`](tests/recorder.rs) |
 | **Small unsafe surface** | 10 `unsafe` blocks, all in one file, each with a written justification | [`sys.rs`](src/sys.rs) |
-| **Measured** | Benchmarks against dash and bash, including the case where the recorder is 2.4 times slower | [Benchmarks](#benchmarks) |
+| **Measured** | Benchmarks against dash and bash, including the case where the recorder is 2.6 times slower | [Benchmarks](#benchmarks) |
 | **Portable** | Every pull request and every push to `main` is tested on Linux and macOS | [CI](https://github.com/The-Aethereal/rust-shell/actions/workflows/ci.yml) |
 | **Documentation that runs** | Each `$` example in this file is executed by a test and its output compared | [`readme.rs`](tests/readme.rs) |
 
-It is about 3,700 lines of Rust without comments and tests. The only sizeable dependency is `rustyline`, for line editing. Process, signal and job control are the project's own code.
+It is about 4,000 lines of Rust without comments and tests. The only sizeable dependency is `rustyline`, for line editing. Process, signal and job control are the project's own code.
 
 ## Contents
 
@@ -90,6 +90,15 @@ On Linux, macOS or WSL, with [Rust](https://rustup.rs) 1.91 or newer:
 ```bash
 cargo install --locked --git https://github.com/The-Aethereal/rust-shell
 pitot
+```
+
+Or take a binary for Linux or macOS, which needs no Rust, from the [releases page](https://github.com/The-Aethereal/rust-shell/releases). `SHA256SUMS` there has the checksums:
+
+```bash
+target=x86_64-unknown-linux-musl   # or aarch64-unknown-linux-musl, aarch64-apple-darwin, x86_64-apple-darwin
+curl -fLO "https://github.com/The-Aethereal/rust-shell/releases/latest/download/pitot-$target.tar.gz"
+tar xzf "pitot-$target.tar.gz"
+"./pitot-$target/pitot"
 ```
 
 Do not use `cargo install pitot`: on crates.io that name belongs to an unrelated program. To remove pitot, run `cargo uninstall pitot`, or delete the binary, and then delete its history in `~/.local/state/pitot`.
@@ -316,7 +325,9 @@ A shell that works in a demo is quick to write. Most of the work is in cases lik
 | Problem | If ignored | What pitot does | Test |
 |---|---|---|---|
 | `3>file` could overwrite one of the shell's own descriptors | Unrelated features break | Keeps its own descriptors at 10 and above. Scripts can only name 0 to 9, and get an error for one that they have not opened | `failed_redirections` |
-| Commands share the script's input | A shell that reads ahead swallows data meant for `cat` | Reads standard input one byte at a time | `commands_read_what_follows_them_in_the_input` |
+| Commands share the script's input | A shell that reads ahead swallows data meant for `cat` | Reads a pipe one byte at a time. In a file it reads more and goes back | `commands_read_what_follows_them_in_the_input` |
+| `echo a\\\` before `rm b` | The second line is an argument, and runs as a command | Counts backslashes instead of looking at the last two | `only_an_unescaped_backslash_continues_a_line` |
+| A command of thousands of lines | Each new line has all lines before it parsed again: 4,000 lines take seconds | Keeps the lexer's state between lines | `time_grows_in_proportion_to_the_input` |
 | File names that are not UTF-8 | A crash | Works on bytes throughout | `invalid_utf8_is_passed_through` |
 | `cd link; cd ..` | Ends up next to the link's target | Tracks the logical path, as POSIX asks | `cd_follows_the_logical_path` |
 | 200 stages with 256 descriptors | "Too many open files" | Makes each pipe just before it is needed | `a_pipeline_of_200_stages_fits_in_the_macos_descriptor_limit` |
@@ -345,20 +356,20 @@ A shell that works in a demo is quick to write. Most of the work is in cases lik
 | **Use a library for line editing** | Write one | It is a large problem of its own and says little about processes | One dependency |
 | **Off in scripts** | Always on | Scripts have nobody to ask "what happened?" and should cost nothing extra | Turn it on with `PITOT_FLIGHT=on` |
 
-[docs/INTERVIEW.md](docs/INTERVIEW.md) goes through the hard parts in more depth, with likely questions and answers.
+[docs/INTERVIEW.md](docs/INTERVIEW.md) goes through the hard parts in more depth, with likely questions and answers. [docs/ROADMAP.md](docs/ROADMAP.md) says what may come next.
 
 ## Testing
 
-`cargo test` runs 192 tests in about 20 seconds once built. CI runs them in debug and release builds on Linux and macOS, with rustfmt and with clippy warnings treated as errors.
+`cargo test` runs 218 tests in about 15 seconds once built. CI runs them in debug and release builds on Linux and macOS, with rustfmt, and with clippy warnings of both Rust 1.91 and the current version treated as errors.
 
 | Suite | Tests | What it checks |
 |---|---:|---|
-| Unit tests in [`src/`](src) | 38 | Lexer, parser, expansion, globbing, job states, one relay link at a time. Includes 20,000 random inputs that must not crash the parser |
-| [`compare_sh.rs`](tests/compare_sh.rs) | 4 | 334 scripts against dash, as `-c`, as a file and on standard input where possible. Then everything again with the recorder on, to prove that recording changes nothing |
-| [`interactive.rs`](tests/interactive.rs) | 38 | Signals, job control, history and completion on a pseudo-terminal |
-| [`recorder.rs`](tests/recorder.rs) | 46 | Counts, limits, endless streams, killed stages, a killed relay |
+| Unit tests in [`src/`](src) | 44 | Lexer, parser, expansion, globbing, job states, one relay link at a time. Includes 30,000 random commands, which must give the same result line by line as all at once |
+| [`compare_sh.rs`](tests/compare_sh.rs) | 4 | 380 scripts against dash, as `-c`, as a file and on standard input where possible. Then everything again with the recorder on, to prove that recording changes nothing |
+| [`interactive.rs`](tests/interactive.rs) | 50 | Signals, job control, history and completion on a pseudo-terminal |
+| [`recorder.rs`](tests/recorder.rs) | 52 | Counts, limits, endless streams, killed stages, a killed relay |
 | [`regressions.rs`](tests/regressions.rs) | 31 | One for each bug of the original version. All 31 fail on it |
-| [`cli.rs`](tests/cli.rs) | 34 | Redirections, variables, exit statuses, scripts, `cd`, failure cases |
+| [`cli.rs`](tests/cli.rs) | 36 | Redirections, variables, exit statuses, scripts, `cd`, failure cases, and how time grows with the input |
 | [`readme.rs`](tests/readme.rs) | 1 | The examples in this file |
 
 Three things keep these tests honest:
@@ -380,27 +391,33 @@ Medians of 11 rounds, with the fastest and slowest in brackets, including shell 
 
 | workload | sh | bash | pitot, recorder off | pitot, recorder on |
 |---|---:|---:|---:|---:|
-| start and exit | 0.5 ms (0.4-0.6) | 0.8 ms (0.7-1.2) | 0.6 ms (0.5-1.0) | 0.7 ms (0.5-0.8) |
-| 500 commands | 171.0 ms (144.2-211.8) | 211.3 ms (203.7-274.4) | 227.5 ms (214.9-271.0) | 232.1 ms (206.5-262.4) |
-| 200 two-stage pipelines | 105.0 ms (93.8-111.7) | 120.0 ms (114.1-134.5) | 113.6 ms (104.7-124.6) | 147.7 ms (133.6-157.8) |
-| 1 GiB, 2 stages, 128 KiB writes | 601.6 ms (563.0-688.2) | 610.4 ms (557.7-768.7) | 587.9 ms (561.9-659.9) | 482.3 ms (447.3-537.8) |
-| 1 GiB, 5 stages, 128 KiB writes | 636.7 ms (597.9-681.6) | 627.4 ms (609.6-666.2) | 635.6 ms (608.4-696.1) | 1542.3 ms (1500.4-1651.3) |
-| 1M writes of 64 bytes | 428.9 ms (410.0-457.9) | 430.9 ms (405.0-478.7) | 420.0 ms (404.1-451.6) | 364.0 ms (346.4-376.1) |
-| sort and count 2M lines | 673.1 ms (636.6-710.6) | 685.7 ms (648.5-724.1) | 671.9 ms (641.8-692.8) | 599.5 ms (571.6-654.2) |
+| start and exit | 0.5 ms (0.4-0.8) | 0.8 ms (0.7-1.1) | 0.6 ms (0.5-0.8) | 0.6 ms (0.5-0.9) |
+| 500 commands | 165.0 ms (151.9-188.9) | 231.2 ms (207.5-259.7) | 241.6 ms (224.5-262.5) | 234.3 ms (213.8-264.3) |
+| 200 two-stage pipelines | 117.4 ms (101.1-140.8) | 144.8 ms (119.6-171.9) | 137.7 ms (109.4-186.0) | 193.3 ms (145.9-326.5) |
+| 1 GiB, 2 stages, 128 KiB writes | 708.6 ms (610.6-861.3) | 661.1 ms (616.7-817.0) | 672.0 ms (620.2-900.6) | 586.6 ms (498.4-1219.4) |
+| 1 GiB, 5 stages, 128 KiB writes | 646.8 ms (623.1-910.3) | 640.9 ms (617.6-956.3) | 637.7 ms (631.2-713.5) | 1628.9 ms (1571.0-1931.3) |
+| 1M writes of 64 bytes | 448.4 ms (426.8-540.1) | 459.1 ms (420.1-495.3) | 456.0 ms (429.8-610.1) | 390.9 ms (378.3-509.5) |
+| sort and count 2M lines | 710.1 ms (645.1-735.0) | 696.7 ms (674.8-768.0) | 692.3 ms (675.1-758.1) | 635.9 ms (601.6-679.4) |
+| a command of 4,000 continued lines | 0.9 ms (0.8-1.2) | 2.7 ms (2.3-3.4) | 2.6 ms (2.0-3.8) | 2.4 ms (2.0-4.1) |
+| a quoted string of 8,000 lines | 0.9 ms (0.8-1.1) | 2.4 ms (1.9-3.0) | 1.5 ms (1.2-2.1) | 1.6 ms (1.3-1.8) |
+| a list of 4,000 lines | 1.5 ms (1.2-2.3) | 5.4 ms (4.2-7.2) | 5.0 ms (3.8-7.3) | 4.7 ms (3.6-5.9) |
+| 100,000 short lines | 26.6 ms (25.2-30.2) | 97.3 ms (92.3-110.3) | 100.5 ms (95.4-106.0) | 96.0 ms (93.4-109.4) |
+| 100,000 short lines, `sh <file` | 27.2 ms (23.9-34.4) | 96.9 ms (90.9-109.1) | 158.3 ms (141.0-165.8) | 146.2 ms (142.1-165.3) |
 
-- **Typical use:** the recorder's cost disappears in the noise when the stages do real work, as in the last row.
-- **Starting recorded pipelines** takes about 0.2 ms more each, for the relay process and its pipes.
-- **The worst case is moving raw data through many stages.** With five stages that do nothing but copy, recording makes the pipeline 2.4 times slower, because one relay process copies for all four links.
+- **Typical use:** the recorder's cost disappears in the noise when the stages do real work, as in "sort and count 2M lines".
+- **Starting recorded pipelines** takes 0.2 to 0.3 ms more each, for the relay process and its pipes.
+- **The worst case is moving raw data through many stages.** With five stages that do nothing but copy, recording makes the pipeline 2.6 times slower, because one relay process copies for all four links.
 - **Two stages are faster recorded than not.** The relay's extra buffer lets the writer and the reader wait for each other less often. This is a side effect and not a feature.
-- **Starting plain commands** is about a third slower than in dash and close to bash.
+- **Starting plain commands** is about 45% slower than in dash and close to bash.
+- **Long commands and long scripts** take about as long as in bash, and dash is faster than both. From `<file` pitot is slower than from a file argument, because it moves the file position back after each line for the commands that share it.
 
 What the recorder is for: changing the last stages of a pipeline whose first stages are slow.
 
 | editing the end of a pipeline | total time |
 |---|---:|
-| first run only | 591.5 ms (574.3-608.0) |
-| first run, then the edited pipeline again | 1181.2 ms (1163.3-1217.6) |
-| first run, then `resume 3 \| ...` | 629.5 ms (601.8-661.9) |
+| first run only | 631.1 ms (610.6-705.4) |
+| first run, then the edited pipeline again | 1287.5 ms (1220.2-1402.0) |
+| first run, then `resume 3 \| ...` | 667.6 ms (644.4-717.0) |
 
 ## Reference
 
@@ -472,7 +489,7 @@ This started from the [CodeCrafters](https://codecrafters.io) "Build your own sh
 | Ctrl-C | Killed the shell | Stops the job |
 | End of input | Printed prompts forever | Ends the shell |
 | Job control, redirections, variables | None | Complete within the [limits](#known-limits) above |
-| Tests | None | 192, on Linux and macOS |
+| Tests | None | 218, on Linux and macOS |
 
 ## License
 
