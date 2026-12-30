@@ -61,7 +61,7 @@ When you use something from the first two lines, pitot says so and does not run 
 | **Tested where it is hard** | 50 tests drive the shell on a real pseudo-terminal: Ctrl-C, Ctrl-Z, terminal handoff, raw mode, zombies | [`interactive.rs`](tests/interactive.rs) |
 | **Honest about its data** | 52 tests for the recorder, several of which try to make it present partial data as complete | [`recorder.rs`](tests/recorder.rs) |
 | **Small unsafe surface** | 10 `unsafe` blocks, all in one file, each with a written justification | [`sys.rs`](src/sys.rs) |
-| **Measured** | Benchmarks against dash and bash, including the case where the recorder is 2.6 times slower | [Benchmarks](#benchmarks) |
+| **Measured** | Benchmarks against dash and bash, including the case where the recorder is 2.5 times slower | [Benchmarks](#benchmarks) |
 | **Portable** | Every pull request and every push to `main` is tested on Linux and macOS | [CI](https://github.com/The-Aethereal/rust-shell/actions/workflows/ci.yml) |
 | **Documentation that runs** | Each `$` example in this file is executed by a test and its output compared | [`readme.rs`](tests/readme.rs) |
 
@@ -391,33 +391,33 @@ Medians of 11 rounds, with the fastest and slowest in brackets, including shell 
 
 | workload | sh | bash | pitot, recorder off | pitot, recorder on |
 |---|---:|---:|---:|---:|
-| start and exit | 0.5 ms (0.4-0.8) | 0.8 ms (0.7-1.1) | 0.6 ms (0.5-0.8) | 0.6 ms (0.5-0.9) |
-| 500 commands | 165.0 ms (151.9-188.9) | 231.2 ms (207.5-259.7) | 241.6 ms (224.5-262.5) | 234.3 ms (213.8-264.3) |
-| 200 two-stage pipelines | 117.4 ms (101.1-140.8) | 144.8 ms (119.6-171.9) | 137.7 ms (109.4-186.0) | 193.3 ms (145.9-326.5) |
-| 1 GiB, 2 stages, 128 KiB writes | 708.6 ms (610.6-861.3) | 661.1 ms (616.7-817.0) | 672.0 ms (620.2-900.6) | 586.6 ms (498.4-1219.4) |
-| 1 GiB, 5 stages, 128 KiB writes | 646.8 ms (623.1-910.3) | 640.9 ms (617.6-956.3) | 637.7 ms (631.2-713.5) | 1628.9 ms (1571.0-1931.3) |
-| 1M writes of 64 bytes | 448.4 ms (426.8-540.1) | 459.1 ms (420.1-495.3) | 456.0 ms (429.8-610.1) | 390.9 ms (378.3-509.5) |
-| sort and count 2M lines | 710.1 ms (645.1-735.0) | 696.7 ms (674.8-768.0) | 692.3 ms (675.1-758.1) | 635.9 ms (601.6-679.4) |
-| a command of 4,000 continued lines | 0.9 ms (0.8-1.2) | 2.7 ms (2.3-3.4) | 2.6 ms (2.0-3.8) | 2.4 ms (2.0-4.1) |
-| a quoted string of 8,000 lines | 0.9 ms (0.8-1.1) | 2.4 ms (1.9-3.0) | 1.5 ms (1.2-2.1) | 1.6 ms (1.3-1.8) |
-| a list of 4,000 lines | 1.5 ms (1.2-2.3) | 5.4 ms (4.2-7.2) | 5.0 ms (3.8-7.3) | 4.7 ms (3.6-5.9) |
-| 100,000 short lines | 26.6 ms (25.2-30.2) | 97.3 ms (92.3-110.3) | 100.5 ms (95.4-106.0) | 96.0 ms (93.4-109.4) |
-| 100,000 short lines, `sh <file` | 27.2 ms (23.9-34.4) | 96.9 ms (90.9-109.1) | 158.3 ms (141.0-165.8) | 146.2 ms (142.1-165.3) |
+| start and exit | 0.4 ms (0.3-0.6) | 0.8 ms (0.7-1.1) | 0.7 ms (0.5-1.1) | 0.6 ms (0.5-0.8) |
+| 500 commands | 163.4 ms (140.8-198.2) | 213.6 ms (197.8-288.6) | 223.3 ms (206.2-305.8) | 221.8 ms (199.7-304.5) |
+| 200 two-stage pipelines | 94.7 ms (90.8-106.8) | 117.8 ms (110.9-164.1) | 104.3 ms (100.6-119.8) | 137.2 ms (131.9-144.7) |
+| 1 GiB, 2 stages, 128 KiB writes | 590.0 ms (564.5-663.2) | 579.4 ms (543.4-653.0) | 579.5 ms (550.9-610.2) | 484.6 ms (455.1-508.3) |
+| 1 GiB, 5 stages, 128 KiB writes | 621.8 ms (585.3-672.4) | 623.9 ms (599.7-797.5) | 619.9 ms (596.5-1209.5) | 1538.9 ms (1497.3-1637.2) |
+| 1M writes of 64 bytes | 419.3 ms (391.0-452.7) | 419.7 ms (404.3-458.5) | 426.8 ms (394.3-443.5) | 348.8 ms (333.4-373.7) |
+| sort and count 2M lines | 675.3 ms (636.4-709.6) | 676.8 ms (626.7-746.9) | 652.6 ms (649.7-729.2) | 606.0 ms (585.4-654.7) |
+| a command of 4,000 continued lines | 0.8 ms (0.6-1.3) | 2.5 ms (2.0-3.0) | 2.3 ms (2.0-3.0) | 2.4 ms (1.9-3.3) |
+| a quoted string of 8,000 lines | 0.8 ms (0.7-1.2) | 2.0 ms (1.8-3.2) | 1.3 ms (1.2-2.0) | 1.4 ms (1.1-1.9) |
+| a list of 4,000 lines | 1.7 ms (1.2-2.9) | 5.4 ms (4.0-6.6) | 5.1 ms (3.7-7.1) | 4.8 ms (3.7-12.0) |
+| 100,000 short lines | 24.7 ms (22.4-29.0) | 88.9 ms (86.9-97.4) | 97.2 ms (91.6-111.8) | 94.2 ms (92.1-100.9) |
+| 100,000 short lines, `sh <file` | 25.4 ms (23.9-28.6) | 94.1 ms (87.6-102.4) | 136.7 ms (134.1-153.4) | 136.6 ms (131.5-148.1) |
 
 - **Typical use:** the recorder's cost disappears in the noise when the stages do real work, as in "sort and count 2M lines".
-- **Starting recorded pipelines** takes 0.2 to 0.3 ms more each, for the relay process and its pipes.
-- **The worst case is moving raw data through many stages.** With five stages that do nothing but copy, recording makes the pipeline 2.6 times slower, because one relay process copies for all four links.
+- **Starting recorded pipelines** takes about 0.2 ms more each, for the relay process and its pipes.
+- **The worst case is moving raw data through many stages.** With five stages that do nothing but copy, recording makes the pipeline 2.5 times slower, because one relay process copies for all four links.
 - **Two stages are faster recorded than not.** The relay's extra buffer lets the writer and the reader wait for each other less often. This is a side effect and not a feature.
-- **Starting plain commands** is about 45% slower than in dash and close to bash.
+- **Starting plain commands** is a little over a third slower than in dash and close to bash.
 - **Long commands and long scripts** take about as long as in bash, and dash is faster than both. From `<file` pitot is slower than from a file argument, because it moves the file position back after each line for the commands that share it.
 
 What the recorder is for: changing the last stages of a pipeline whose first stages are slow.
 
 | editing the end of a pipeline | total time |
 |---|---:|
-| first run only | 631.1 ms (610.6-705.4) |
-| first run, then the edited pipeline again | 1287.5 ms (1220.2-1402.0) |
-| first run, then `resume 3 \| ...` | 667.6 ms (644.4-717.0) |
+| first run only | 599.9 ms (548.0-676.0) |
+| first run, then the edited pipeline again | 1197.0 ms (1140.1-1290.4) |
+| first run, then `resume 3 \| ...` | 644.9 ms (615.1-717.6) |
 
 ## Reference
 
