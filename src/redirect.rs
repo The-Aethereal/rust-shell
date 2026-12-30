@@ -36,6 +36,10 @@ impl Fds {
         Some(fds)
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     fn add(&mut self, env: &Env, r: &Redir) -> Result<(), String> {
         let target = expand::single(env, &r.target);
         let shown = String::from_utf8_lossy(&target).into_owned();

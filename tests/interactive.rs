@@ -159,6 +159,43 @@ fn ctrl_z_and_ctrl_backslash_at_the_prompt_do_no_harm() {
     assert_eq!(p.run("echo alive"), "alive\n<0>");
 }
 
+#[test]
+fn ctrl_c_ends_a_sourced_file_and_the_line() {
+    let mut p = Pty::start();
+    let file = p.home.path().join("file");
+    std::fs::write(file, "sleep 30\necho n\"\"o\n").unwrap();
+    p.start_job(". ./file; echo n\"\"o", &["sleep 30"]);
+    let out = interrupt(&mut p);
+    assert!(!out.contains("no"), "{out}");
+    assert_eq!(p.run("echo $?"), "130\n<0>");
+}
+
+/// A script stops there, but at a prompt the user can go on.
+#[test]
+fn an_error_in_a_sourced_file_does_not_end_the_shell() {
+    let mut p = Pty::start();
+    let file = p.home.path().join("file");
+    std::fs::write(file, "echo in\nset -e\necho n\"\"o\n").unwrap();
+    let refused = "pitot: syntax error: the builtin `set` is not supported\n<2>";
+    assert_eq!(p.run(". ./file"), format!("in\n{refused}"));
+    p.line("set -e; echo n\"\"o");
+    let out = p.expect("$ ");
+    assert!(
+        out.contains("is not supported") && !out.contains("no\r"),
+        "{out}"
+    );
+    assert_eq!(
+        p.run(". ./nosuch"),
+        "pitot: ./nosuch: No such file or directory\n<2>"
+    );
+    assert_eq!(
+        p.run("eval 'exit_status=3; sh -c \"exit $exit_status\"'"),
+        "<3>"
+    );
+    p.line("eval 'exit 6'");
+    assert_eq!(p.wait_exit(), 6);
+}
+
 // Stopping and continuing jobs
 
 #[test]

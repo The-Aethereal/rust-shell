@@ -897,8 +897,6 @@ fn an_interactive_shell_records_unless_the_line_starts_with_a_space() {
 /// Going over it must cost only the capture and never the pipeline's data.
 #[test]
 fn a_file_size_limit_does_not_cut_the_pipeline_short() {
-    let out = sh_recorded("ulimit -f 1 2>/dev/null; seq 100000 | cat | tail -1\n");
-    assert_eq!(out.stdout, "100000\n");
     let mut cmd = Command::new("sh");
     cmd.args(["-c", "ulimit -f 1; exec \"$0\""]).arg(shell());
     cmd.env("PITOT_FLIGHT", "on");

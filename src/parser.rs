@@ -8,6 +8,7 @@
 //! ```
 
 use crate::ast::{AndOr, Command, Connector, Item, Part, Pipeline, Redir, RedirKind, Word};
+use crate::builtins;
 use crate::lexer::{SyntaxError, Tok, Token, is_name, lex};
 
 /// Words that begin compound commands in POSIX sh. Rejecting them gives a
@@ -149,6 +150,9 @@ impl Parser<'_> {
                         if let Some(r) = RESERVED.iter().find(|r| name == Some(r.as_bytes())) {
                             return Err(SyntaxError::Invalid(format!("`{r}` is not supported")));
                         }
+                        if let Some(name) = literal(&w).filter(|n| builtins::is_missing(n)) {
+                            return Err(SyntaxError::Invalid(builtins::refusal(&name)));
+                        }
                     }
                     cmd.words.push(w);
                 }
@@ -208,6 +212,18 @@ fn plain(w: &Word) -> Option<&[u8]> {
         ] => Some(text),
         _ => None,
     }
+}
+
+/// The text of a word that needs no expansion, quoted or not.
+fn literal(w: &Word) -> Option<Vec<u8>> {
+    let text = |part: &Part| match part {
+        Part::Lit { text, .. } => Some(text.clone()),
+        Part::Param { .. } => None,
+    };
+    w.0.iter()
+        .map(text)
+        .collect::<Option<Vec<_>>>()
+        .map(|t| t.concat())
 }
 
 /// Splits `NAME=value`, where the name and `=` must be unquoted.
@@ -303,6 +319,9 @@ mod tests {
             "(a)",
             "a | ! b",
             "f() a",
+            "set -e",
+            "echo a; x=1 >f 'se't -e",
+            "true || read x",
         ] {
             assert!(
                 matches!(parse(src.as_bytes()), Err(SyntaxError::Invalid(_))),

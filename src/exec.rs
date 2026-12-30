@@ -39,6 +39,8 @@ pub struct Shell {
     pub exit_warned: bool,
     /// This is a forked stage whose output goes to another stage.
     pub in_pipeline: bool,
+    /// How many `.` and `eval` commands are being run inside each other.
+    pub nesting: usize,
 }
 
 /// The terminal and how the shell wants it configured.
@@ -136,6 +138,7 @@ impl Shell {
             history: Vec::new(),
             exit_warned: false,
             in_pipeline: false,
+            nesting: 0,
         }
     }
 
@@ -152,9 +155,17 @@ impl Shell {
         }
     }
 
+    /// Ends a script after an error that leaves the rest without a meaning. At a
+    /// prompt the user can see the message and decide.
+    pub fn give_up(&mut self) {
+        if !self.interactive {
+            self.exit = Some(2);
+        }
+    }
+
     /// After `exit`, or Ctrl-C, which abandons the whole line and not just the
     /// command that was running.
-    fn must_stop(&mut self) -> bool {
+    pub fn must_stop(&mut self) -> bool {
         if self.interactive && sys::interrupted() {
             self.env.status = 128 + libc::SIGINT;
             return true;
@@ -193,9 +204,13 @@ impl Shell {
     }
 
     fn expand<'a>(&self, p: &'a Pipeline) -> Vec<Stage<'a>> {
-        let expand = |cmd: &'a Command| Stage {
-            argv: expand::fields(&self.env, &cmd.words),
-            cmd,
+        let expand = |cmd: &'a Command| {
+            let mut argv = expand::fields(&self.env, &cmd.words);
+            // `command NAME` skips functions, and there are none.
+            while argv.len() > 1 && argv[0] == b"command" && !argv[1].starts_with(b"-") {
+                argv.remove(0);
+            }
+            Stage { argv, cmd }
         };
         p.commands.iter().map(expand).collect()
     }
@@ -206,8 +221,8 @@ impl Shell {
         let Some(fds) = Fds::open(&self.env, &stage.cmd.redirs) else {
             // POSIX: for a special builtin this error ends a script.
             let special = stage.argv.first().is_some_and(|n| builtins::is_special(n));
-            if special && !self.interactive {
-                self.exit = Some(2);
+            if special {
+                self.give_up();
             }
             return if special { 2 } else { 1 };
         };
@@ -282,6 +297,14 @@ impl Shell {
 
     /// Forks one child per stage and enters them in the job table.
     fn launch(&mut self, stages: &[Stage], text: &str, background: bool) -> Result<usize, i32> {
+        // The parser has refused those that it could see. The others come from
+        // variables.
+        let mut names = stages.iter().filter_map(|s| s.argv.first());
+        if let Some(name) = names.find(|n| builtins::is_missing(n)) {
+            warn(&builtins::refusal(name));
+            self.give_up();
+            return Err(2);
+        }
         let epoch = Instant::now();
         let base = self.resume_base(stages).map_err(|msg| {
             warn(&msg);
@@ -603,6 +626,9 @@ fn output_file(env: &Env, stages: &[Stage]) -> Option<OutputFile> {
 /// Finds a command in `PATH`. A file that exists but may not be executed gives
 /// EACCES, so that the caller can tell 126 from 127.
 pub fn find_command(env: &Env, name: &[u8]) -> Result<Bytes, Errno> {
+    if builtins::is_missing(name) {
+        return Err(Errno::ENOENT); // whatever macOS has in its place
+    }
     if name.contains(&b'/') {
         return check_executable(name).map(|()| name.to_vec());
     }
