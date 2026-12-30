@@ -117,7 +117,7 @@ Two corrections are made. The relay cannot see processes exit, so the shell adju
 Processes, signals and terminals are what the project is about. Line editing is a large, separate problem (key bindings, Unicode widths, redrawing) that says little about systems programming.
 
 **How do you know that it behaves like sh?**
-`compare_sh.rs` runs 380 scripts through pitot and dash and compares output, status and the files left behind. A second list holds the deliberate differences and checks that they still differ. The suite runs again with the recorder on, to show that recording does not change results. Before the first release, tens of thousands of random scripts were compared as well, with bash as the tie-breaker. That found what nobody had thought of writing down, such as three backslashes at the end of a line.
+`compare_sh.rs` runs 381 scripts through pitot and dash and compares output, status and the files left behind. A second list holds the deliberate differences and checks that they still differ. The suite runs again with the recorder on, to show that recording does not change results. Before the first release, tens of thousands of random scripts were compared as well, with bash as the tie-breaker. That found what nobody had thought of writing down, such as three backslashes at the end of a line.
 
 **What does the recorder cost?**
 See the benchmarks in the README. Starting processes and typical text processing hardly change. The worst case is raw throughput: pipelines that do nothing but move data at gigabytes per second, above all with many stages, because one relay copies for every link.

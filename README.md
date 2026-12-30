@@ -57,7 +57,7 @@ When you use something from the first two lines, pitot says so and does not run 
 
 | | | Where to check |
 |---|---|---|
-| **Behaves like `sh`** | 380 scripts give the same output, exit status and files as dash, with the recorder off and on | [`compare_sh.rs`](tests/compare_sh.rs) |
+| **Behaves like `sh`** | 381 scripts give the same output, exit status and files as dash, with the recorder off and on | [`compare_sh.rs`](tests/compare_sh.rs) |
 | **Tested where it is hard** | 50 tests drive the shell on a real pseudo-terminal: Ctrl-C, Ctrl-Z, terminal handoff, raw mode, zombies | [`interactive.rs`](tests/interactive.rs) |
 | **Honest about its data** | 52 tests for the recorder, several of which try to make it present partial data as complete | [`recorder.rs`](tests/recorder.rs) |
 | **Small unsafe surface** | 10 `unsafe` blocks, all in one file, each with a written justification | [`sys.rs`](src/sys.rs) |
@@ -365,7 +365,7 @@ A shell that works in a demo is quick to write. Most of the work is in cases lik
 | Suite | Tests | What it checks |
 |---|---:|---|
 | Unit tests in [`src/`](src) | 44 | Lexer, parser, expansion, globbing, job states, one relay link at a time. Includes 30,000 random commands, which must give the same result line by line as all at once |
-| [`compare_sh.rs`](tests/compare_sh.rs) | 4 | 380 scripts against dash, as `-c`, as a file and on standard input where possible. Then everything again with the recorder on, to prove that recording changes nothing |
+| [`compare_sh.rs`](tests/compare_sh.rs) | 4 | 381 scripts against dash, as `-c`, as a file and on standard input where possible. Then everything again with the recorder on, to prove that recording changes nothing |
 | [`interactive.rs`](tests/interactive.rs) | 50 | Signals, job control, history and completion on a pseudo-terminal |
 | [`recorder.rs`](tests/recorder.rs) | 52 | Counts, limits, endless streams, killed stages, a killed relay |
 | [`regressions.rs`](tests/regressions.rs) | 31 | One for each bug of the original version. All 31 fail on it |
