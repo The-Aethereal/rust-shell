@@ -127,14 +127,18 @@ impl Stats {
 
     fn decode(bytes: &[u8], links: usize) -> Stats {
         let words: Vec<u64> = bytes
-            .chunks_exact(8)
-            .map(|c| u64::from_le_bytes(c.try_into().unwrap_or_default()))
+            .as_chunks()
+            .0
+            .iter()
+            .map(|c| u64::from_le_bytes(*c))
             .collect();
         let split = 1 + links * WORDS_PER_LINK;
         Stats {
             elapsed: Duration::from_nanos(words[0]),
             links: words[1..split]
-                .chunks_exact(WORDS_PER_LINK)
+                .as_chunks::<WORDS_PER_LINK>()
+                .0
+                .iter()
                 .map(|w| LinkStats {
                     produced: w[0],
                     delivered: w[1],

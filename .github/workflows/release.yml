@@ -1,0 +1,80 @@
+name: Release
+
+# A tag such as v0.1.0 builds the binaries and puts them into a draft release,
+# which only becomes public when someone publishes it. A pull request that
+# changes this file builds them too, without a release.
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths: [.github/workflows/release.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      matrix:
+        include:
+          # musl makes them independent of the C library of the distribution.
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm }
+          - { target: aarch64-apple-darwin, os: macos-latest }
+          - { target: x86_64-apple-darwin, os: macos-latest }
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Compare the tag with the version in Cargo.toml
+        if: github.ref_type == 'tag'
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - run: rustup toolchain install 1.91 --profile minimal --target "$TARGET" && rustup default 1.91
+      - run: cargo build --release --locked --target "$TARGET"
+      - name: Run the tests on the binary that is going to be released
+        # An Intel binary would need Rosetta on this machine.
+        if: matrix.target != 'x86_64-apple-darwin'
+        run: PITOT_TEST_BIN="$PWD/target/$TARGET/release/pitot" cargo test --locked --tests
+      - name: Pack
+        run: |
+          mkdir "pitot-$TARGET"
+          cp "target/$TARGET/release/pitot" README.md LICENSE "pitot-$TARGET"
+          tar czf "pitot-$TARGET.tar.gz" "pitot-$TARGET"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pitot-${{ matrix.target }}
+          path: pitot-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - run: sha256sum pitot-*.tar.gz | tee SHA256SUMS && test "$(wc -l <SHA256SUMS)" = 4
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SHA256SUMS
+          path: SHA256SUMS
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --generate-notes pitot-*.tar.gz SHA256SUMS
+        env:
+          GH_TOKEN: ${{ github.token }}

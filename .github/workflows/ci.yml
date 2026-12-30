@@ -2,6 +2,7 @@ name: CI
 
 on:
   push:
+    branches: [main]
   pull_request:
 
 permissions:
@@ -26,6 +27,9 @@ jobs:
         shell: bash
       - run: set -o pipefail; cargo test --locked --no-fail-fast --release 2>&1 | tee test.log
         shell: bash
+      # Warnings that are new in the current Rust. Contributors and `cargo install`
+      # use that one, and the pinned version would not show them.
+      - run: rustup toolchain install stable --profile minimal --component clippy && cargo +stable clippy --locked --all-targets -- -D warnings
       - name: Show failures as an annotation
         if: failure()
         shell: bash
