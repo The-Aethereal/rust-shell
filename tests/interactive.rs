@@ -797,12 +797,13 @@ fn a_byte_that_is_not_utf8_does_not_end_the_shell() {
 #[test]
 fn time_spent_stopped_is_not_counted() {
     let mut p = Pty::start();
-    p.line("sh -c 'kill -STOP 0; sleep 0.3; echo x' | cat");
-    p.expect("Stopped");
-    p.expect("$ ");
+    // Ctrl-Z, and not a stage that stops the group: that could come before the
+    // others have joined it, or while a stage is starting its own child.
+    p.start_job("sleep 1 | cat", &["sleep 1", "cat"]);
+    suspend(&mut p);
     p.run("sleep 2");
     p.line("fg");
-    p.expect("x\r\n");
+    p.expect("sleep 1 | cat\r\n");
     p.expect("$ ");
     let report = p.run("flight");
     for row in report.lines().skip(1).take(2) {
