@@ -204,8 +204,9 @@ fn command(sh: &mut Shell, args: &[Bytes], io: &Fds) -> i32 {
         [] => 0,
         [end] if end == b"--" => 0,
         [flag, rest @ ..] if flag == b"-v" => {
-            let mut status = if rest.is_empty() { 0 } else { 127 };
-            for name in names(rest) {
+            let names = names(rest);
+            let mut status = if names.is_empty() { 0 } else { 127 };
+            for name in names {
                 let path = if find(&name).is_some() {
                     name
                 } else if let Ok(path) = find_command(&sh.env, &name) {
@@ -684,7 +685,15 @@ fn flight(sh: &mut Shell, args: &[Bytes], io: &Fds) -> i32 {
     }
 }
 
+/// For `flight` and `peek`, which must be about the pipeline before them.
 fn last_stages(sh: &mut Shell) -> Result<Vec<Stage>, String> {
+    if sh.flight.skipped {
+        sh.flight.last = None;
+    }
+    recorded_stages(sh)
+}
+
+fn recorded_stages(sh: &mut Shell) -> Result<Vec<Stage>, String> {
     // A stage that has just failed must not pass for one that is still running,
     // nor its output for complete.
     let control = sh.term.is_some();
@@ -771,7 +780,7 @@ const RESUME_USAGE: &str = "usage: resume [--partial] STAGE | command ...";
 pub fn resume_source(sh: &mut Shell, args: &[Bytes]) -> Result<Vec<Stage>, String> {
     let (partial, n) = parse_resume(args).ok_or(RESUME_USAGE)?;
     let fail = |msg| format!("resume: {msg}");
-    let mut stages = last_stages(sh).map_err(fail)?;
+    let mut stages = recorded_stages(sh).map_err(fail)?;
     let i = stage_index(&stages, &n).map_err(fail)?;
     let why = stages[i].capture.as_ref().and_then(|c| c.explain(i + 1));
     if let Some(why) = why.filter(|_| !partial) {

@@ -36,7 +36,7 @@ The terminal has one *foreground process group*. Ctrl-C and Ctrl-Z go to that wh
 
 **Race 1: joining the group.** The child calls `setpgid`, and so does the parent. Either may run first, and both need the group to exist: the child before `exec`, the parent before it forks the next stage into the same group. The second call is harmless.
 
-**Race 2: owning the terminal.** The child also calls `tcsetpgrp` for itself. If only the parent did, a fast command could read the terminal before the handover and be stopped. All of them first check that the shell still has the terminal. In `bash | tee log`, a late `tee` would otherwise take it away from a command that the inner shell has already started.
+**Race 2: owning the terminal.** The child also calls `tcsetpgrp` for itself. If only the parent did, a fast command could read the terminal before the handover and be stopped. All of them first check that the shell still has the terminal. In `bash | tee log`, a late `tee` would otherwise often take it away from a command that the inner shell has already started. Checking and handing over are two system calls, so this makes the race very unlikely and not impossible.
 
 **Race 3: a first stage that exits at once.** In `true | sleep 1`, the group is named after `true`. If the shell collected it before `sleep` joined, the group would be gone. The shell never waits while it is still launching, so the dead leader stays a zombie and keeps the group alive.
 
