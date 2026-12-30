@@ -4,6 +4,7 @@ version = "0.1.0"
 authors = ["Suryansh Saxena"]
 description = "A Unix shell with a flight recorder for pipelines"
 repository = "https://github.com/The-Aethereal/rust-shell"
+license = "MIT"
 edition = "2024"
 rust-version = "1.91"
 
