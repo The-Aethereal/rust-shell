@@ -300,8 +300,8 @@ fn kill_sends_signals_to_processes_and_jobs() {
         ("sleep 30 & kill $!; wait $!; echo $?", "143\n"),
         ("sleep 30 & kill -9 $!; wait $!; echo $?", "137\n"),
         (
-            "sleep 30 & kill -s INT 1 $! 2>f || kill -KILL $!; wait; grep -c 'kill: 1: ' f",
-            "1\n",
+            "sleep 30 & kill -s TERM x $! 2>f; echo $?; wait $!; echo $?; grep -c 'kill: x: ' f",
+            "1\n143\n1\n",
         ),
         (
             "sleep 30 | sleep 31 & kill -SIGKILL %1; wait %1; echo $?",
@@ -310,7 +310,7 @@ fn kill_sends_signals_to_processes_and_jobs() {
         ("sleep 30 & kill -0 $! && kill -- $! && echo a; wait", "a\n"),
         ("kill -l | grep -c 'INT.*KILL'", "1\n"),
         (
-            "kill 2>f || kill %1 2>>f || kill x 2>>f || kill -NO 1 2>>f || grep -c . f",
+            "kill 2>f || kill %1 2>>f || kill x 2>>f || kill -NO $$ 2>>f || grep -c . f",
             "4\n",
         ),
         (
