@@ -29,8 +29,16 @@ pub fn expand(field: &[QByte]) -> Vec<Bytes> {
         }
         paths = next;
     }
-    // Literal components after a glob, as in `*/Cargo.toml`, may not exist.
-    paths.retain(|p| fs::symlink_metadata(OsStr::from_bytes(p)).is_ok());
+    // Literal components after a glob, as in `*/Cargo.toml`, may not exist. What
+    // the last component matched does, and asking again would be slow for many
+    // files, above all on a network drive or a Windows drive in WSL.
+    if !field
+        .rsplit(|&(c, _)| c == b'/')
+        .next()
+        .is_some_and(has_magic)
+    {
+        paths.retain(|p| fs::symlink_metadata(OsStr::from_bytes(p)).is_ok());
+    }
     paths.sort();
     paths
 }
@@ -222,6 +230,8 @@ mod tests {
         assert_eq!(run("*.txt"), ["a.txt", "b.txt"]);
         assert_eq!(run("*/x.txt"), ["sub/x.txt"]);
         assert_eq!(run("*/"), ["sub/"]);
+        assert_eq!(run("*/nope"), [""; 0]);
+        assert_eq!(run("su*/*.txt"), ["sub/x.txt"]);
         assert_eq!(run(".h*"), [".hidden"]);
         assert!(run("nope*").is_empty());
     }
