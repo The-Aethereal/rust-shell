@@ -2,6 +2,7 @@
 
 use crate::ast::Bytes;
 use crate::builtins;
+use crate::exec::warn;
 use rustyline::completion::{Completer, FilenameCompleter, Pair};
 use rustyline::error::ReadlineError;
 use rustyline::highlight::Highlighter;
@@ -12,7 +13,7 @@ use rustyline::{Behavior, CompletionType, Config, Context, Editor, Helper};
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
-use std::io::IsTerminal;
+use std::io::{ErrorKind, IsTerminal};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -32,7 +33,7 @@ pub struct LineEditor {
 }
 
 impl LineEditor {
-    pub fn new(history: Option<PathBuf>) -> rustyline::Result<LineEditor> {
+    pub fn new(mut history: Option<PathBuf>) -> rustyline::Result<LineEditor> {
         let behavior = if std::io::stdout().is_terminal() {
             Behavior::Stdio
         } else {
@@ -50,7 +51,16 @@ impl LineEditor {
             programs: RefCell::default(),
         }));
         if let Some(file) = &history {
-            let _ = editor.load_history(file); // absent on the first run
+            match editor.load_history(file) {
+                Err(ReadlineError::Io(e)) if e.kind() == ErrorKind::NotFound => {} // first run
+                Err(e) => {
+                    // Adding to a file that cannot be read would fail each time.
+                    let file = file.display();
+                    warn(&format!("the history is not saved: {file}: {e}"));
+                    history = None;
+                }
+                Ok(()) => {}
+            }
         }
         Ok(LineEditor { editor, history })
     }
@@ -79,8 +89,8 @@ impl LineEditor {
         match self.editor.readline(prompt) {
             Ok(line) => Line::Text(line),
             Err(ReadlineError::Interrupted) => Line::Interrupted,
-            Err(ReadlineError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidData => {
-                crate::exec::warn("input is not valid UTF-8");
+            Err(ReadlineError::Io(e)) if e.kind() == ErrorKind::InvalidData => {
+                warn("input is not valid UTF-8");
                 Line::Interrupted
             }
             Err(_) => Line::Eof,
