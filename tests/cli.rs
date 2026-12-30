@@ -626,8 +626,9 @@ fn what_cannot_be_redirected_or_understood_is_refused() {
     assert_eq!(dir.run(&["-c", "shift; echo no"]).stdout, "");
 }
 
-/// Compares the time for four times the input, not with a fixed limit. Linear
-/// growth gives a factor of about 4, and quadratic growth about 16.
+/// Compares the time for 16 times the input, not with a fixed limit. Linear
+/// growth gives a factor of up to 16, and quadratic growth about 256, which
+/// leaves room for a busy machine.
 #[test]
 fn time_grows_in_proportion_to_the_input() {
     type Generate = fn(usize) -> String;
@@ -662,11 +663,11 @@ fn time_grows_in_proportion_to_the_input() {
         (0..3).map(|_| run()).min().unwrap()
     };
     for (name, generate) in cases {
-        let (small, large) = (time(&generate(2_000)), time(&generate(8_000)));
+        let (small, large) = (time(&generate(1_000)), time(&generate(16_000)));
         let factor = large.as_secs_f64() / small.as_secs_f64();
         assert!(
-            factor < 9.0,
-            "{name}: {small:?}, then {large:?} for 4 times as much"
+            factor < 64.0,
+            "{name}: {small:?}, then {large:?} for 16 times as much"
         );
     }
 }
