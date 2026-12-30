@@ -202,7 +202,7 @@ impl Parser<'_> {
 }
 
 /// The text of a word that is one unquoted literal.
-fn plain(w: &Word) -> Option<&[u8]> {
+pub fn plain(w: &Word) -> Option<&[u8]> {
     match w.0.as_slice() {
         [
             Part::Lit {
@@ -227,7 +227,7 @@ fn literal(w: &Word) -> Option<Vec<u8>> {
 }
 
 /// Splits `NAME=value`, where the name and `=` must be unquoted.
-fn as_assignment(w: &Word) -> Option<(Vec<u8>, Word)> {
+pub fn as_assignment(w: &Word) -> Option<(Vec<u8>, Word)> {
     let Some(Part::Lit {
         text,
         quoted: false,

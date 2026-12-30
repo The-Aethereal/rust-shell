@@ -219,6 +219,17 @@ fn special_parameters() {
 }
 
 #[test]
+fn ppid_is_the_process_that_started_the_shell() {
+    let mut cmd = Command::new("sh");
+    // A value from the environment is not believed.
+    let script = "PPID=1 \"$0\" -c 'echo $PPID; PPID=2; echo $PPID'; echo $$";
+    cmd.args(["-c", script]).arg(shell());
+    let out = run_command(cmd, b"").stdout;
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[0], lines[2], "{out}");
+}
+
+#[test]
 fn script_file_with_arguments() {
     let dir = Dir::new();
     dir.write(

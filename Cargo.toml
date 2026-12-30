@@ -9,7 +9,7 @@ rust-version = "1.91"
 
 [dependencies]
 libc = "0.2"
-nix = { version = "0.32", features = ["process", "fs", "signal", "term", "poll"] }
+nix = { version = "0.32", features = ["process", "fs", "signal", "term", "poll", "user"] }
 rustyline = { version = "18", default-features = false, features = [
     "with-file-history",
     "buffer-redux", # keeps what is typed while a command runs

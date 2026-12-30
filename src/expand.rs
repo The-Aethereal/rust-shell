@@ -5,9 +5,34 @@
 use crate::ast::{Bytes, Param, Part, Word};
 use crate::env::Env;
 use crate::glob;
+use crate::parser::{as_assignment, plain};
+use std::os::unix::ffi::OsStringExt;
+
+pub const DEFAULT_IFS: &[u8] = b" \t\n";
 
 /// A byte and whether it was quoted. Quoted bytes are never glob characters.
 pub type QByte = (u8, bool);
+
+/// Expands the words of a command. `NAME=value` after `export` is treated like
+/// any other assignment, so `export a=$b` does not split the value.
+pub fn command(env: &Env, words: &[Word]) -> Vec<Bytes> {
+    let names = words.iter().take_while(|w| plain(w) == Some(b"command"));
+    let first = names.count();
+    if words.get(first).and_then(plain) != Some(b"export") {
+        return fields(env, words);
+    }
+    let (start, args) = words.split_at(first + 1);
+    let mut out = fields(env, start);
+    for word in args {
+        match as_assignment(word) {
+            Some((name, value)) => {
+                out.push([&name, b"=".as_slice(), &assigned(env, &value)].concat())
+            }
+            None => out.extend(fields(env, std::slice::from_ref(word))),
+        }
+    }
+    out
+}
 
 /// Expands words into command arguments.
 pub fn fields(env: &Env, words: &[Word]) -> Vec<Bytes> {
@@ -126,7 +151,7 @@ impl Fields {
 }
 
 fn ifs(env: &Env) -> &[u8] {
-    env.get(b"IFS").unwrap_or(b" \t\n")
+    env.get(b"IFS").unwrap_or(DEFAULT_IFS)
 }
 
 fn value(env: &Env, param: &Param) -> Bytes {
@@ -152,12 +177,20 @@ fn value(env: &Env, param: &Param) -> Bytes {
     }
 }
 
-/// Replaces each unquoted `~` that stands for `$HOME`: at the start of the
-/// word (or after a `:` in an assignment), and followed by `/` or the end.
+/// The directory that `~` or `~name` stands for.
+fn home(env: &Env, name: &[u8]) -> Option<Bytes> {
+    if name.is_empty() {
+        return env.get(b"HOME").map(<[u8]>::to_vec);
+    }
+    let name = std::str::from_utf8(name).ok()?;
+    let user = nix::unistd::User::from_name(name).ok()??;
+    Some(user.dir.into_os_string().into_vec())
+}
+
+/// Replaces each unquoted `~` or `~name` that stands for a home directory: at
+/// the start of the word (or after a `:` in an assignment), and followed by `/`
+/// or the end. If there is no such directory it stays as it is.
 fn tilde(env: &Env, word: &Word, assignment: bool) -> Vec<Part> {
-    let Some(home) = env.get(b"HOME") else {
-        return word.0.clone();
-    };
     let ends = |c: u8| c == b'/' || (assignment && c == b':');
     let mut out = Vec::new();
     let mut at_start = true;
@@ -172,22 +205,30 @@ fn tilde(env: &Env, word: &Word, assignment: bool) -> Vec<Part> {
             continue;
         };
         let mut plain = Bytes::new();
-        for (j, &c) in text.iter().enumerate() {
-            let next = text.get(j + 1);
-            let last = next.is_none() && i + 1 == word.0.len();
-            if at_start && c == b'~' && (last || next.is_some_and(|&c| ends(c))) {
-                let text = std::mem::take(&mut plain);
-                out.push(Part::Lit {
-                    text,
-                    quoted: false,
-                });
-                out.push(Part::Lit {
-                    text: home.to_vec(),
-                    quoted: true, // the result is not split or globbed
-                });
-            } else {
-                plain.push(c);
+        let mut rest = text.as_slice();
+        while let Some((&c, after)) = rest.split_first() {
+            rest = after;
+            if at_start && c == b'~' {
+                let end = after.iter().position(|&c| ends(c));
+                // Quoted text or a parameter may follow, as in `~"a"`.
+                let whole = end.is_some() || i + 1 == word.0.len();
+                let (name, tail) = after.split_at(end.unwrap_or(after.len()));
+                if let Some(home) = home(env, name).filter(|_| whole) {
+                    let text = std::mem::take(&mut plain);
+                    out.push(Part::Lit {
+                        text,
+                        quoted: false,
+                    });
+                    out.push(Part::Lit {
+                        text: home,
+                        quoted: true, // the result is not split or globbed
+                    });
+                    rest = tail;
+                    at_start = false;
+                    continue;
+                }
             }
+            plain.push(c);
             at_start = assignment && c == b':';
         }
         out.push(Part::Lit {
@@ -262,8 +303,8 @@ mod tests {
     #[test]
     fn tilde_only_at_the_start_and_unquoted() {
         assert_eq!(
-            run("~ ~/x '~' a~ ~root"),
-            ["/home/me", "/home/me/x", "~", "a~", "~root"]
+            run("~ ~/x '~' a~ ~nosuchuser ~'a'"),
+            ["/home/me", "/home/me/x", "~", "a~", "~nosuchuser", "~a"]
         );
     }
 

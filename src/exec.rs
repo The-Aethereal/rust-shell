@@ -205,7 +205,7 @@ impl Shell {
 
     fn expand<'a>(&self, p: &'a Pipeline) -> Vec<Stage<'a>> {
         let expand = |cmd: &'a Command| {
-            let mut argv = expand::fields(&self.env, &cmd.words);
+            let mut argv = expand::command(&self.env, &cmd.words);
             // `command NAME` skips functions, and there are none.
             while argv.len() > 1 && argv[0] == b"command" && !argv[1].starts_with(b"-") {
                 argv.remove(0);
