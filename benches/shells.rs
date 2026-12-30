@@ -9,6 +9,7 @@
 //! of the machine affects all shells alike. The table shows the median and, in
 //! brackets, the fastest and slowest round. Times include shell start-up.
 
+use std::fs::File;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -17,6 +18,8 @@ const ROUNDS: usize = 11;
 struct Workload {
     name: &'static str,
     script: String,
+    /// Read the script from standard input instead of a file.
+    stdin: bool,
 }
 
 fn repeat(command: &str, times: usize) -> String {
@@ -24,7 +27,11 @@ fn repeat(command: &str, times: usize) -> String {
 }
 
 fn workloads() -> Vec<Workload> {
-    let w = |name, script: String| Workload { name, script };
+    let w = |name, script: String| Workload {
+        name,
+        script,
+        stdin: false,
+    };
     vec![
         w("start and exit", ":".into()),
         w("500 commands", repeat("/bin/true", 500)),
@@ -49,21 +56,44 @@ fn workloads() -> Vec<Workload> {
             "sort and count 2M lines",
             "seq 2000000 | awk '{ print $1 % 1000 }' | sort | uniq -c | sort -rn | head -3".into(),
         ),
+        w(
+            "a command of 4,000 continued lines",
+            format!(": {}\n", "a \\\n".repeat(4000)),
+        ),
+        w(
+            "a quoted string of 8,000 lines",
+            format!(": '{}'\n", "some text\n".repeat(8000)),
+        ),
+        w("a list of 4,000 lines", repeat(": &&", 4000) + ":"),
+        w("100,000 short lines", repeat(": a b", 100_000)),
+        Workload {
+            stdin: true,
+            ..w("100,000 short lines, `sh <file`", repeat(": a b", 100_000))
+        },
     ]
 }
 
-fn time(shell: &str, env: &str, script: &str) -> Duration {
+/// The script is in a file, because an argument may not be this long.
+fn time(shell: &str, env: &str, script: &str, stdin: bool) -> Duration {
+    let file = std::env::temp_dir().join(format!("pitot-bench-{}", std::process::id()));
+    std::fs::write(&file, script).expect("cannot write the script");
+    let mut cmd = Command::new(shell);
+    if stdin {
+        cmd.stdin(File::open(&file).expect("cannot read the script"));
+    } else {
+        cmd.arg(&file).stdin(Stdio::null());
+    }
     let start = Instant::now();
-    let status = Command::new(shell)
-        .args(["-c", script])
+    let status = cmd
         .env("PITOT_FLIGHT", env)
         .env("LC_ALL", "C")
-        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .status()
         .expect("cannot start a shell");
+    let time = start.elapsed();
     assert!(status.success(), "{shell} failed on: {script}");
-    start.elapsed()
+    let _ = std::fs::remove_file(file);
+    time
 }
 
 fn summary(mut times: Vec<Duration>) -> String {
@@ -88,7 +118,7 @@ fn compare_shells(filter: &str) {
         let mut times = vec![Vec::new(); shells.len()];
         for _ in 0..ROUNDS {
             for (times, (_, shell, env)) in times.iter_mut().zip(shells) {
-                times.push(time(shell, env, &w.script));
+                times.push(time(shell, env, &w.script, w.stdin));
             }
         }
         let cells: Vec<String> = times.into_iter().map(summary).collect();
@@ -109,9 +139,9 @@ fn resume(filter: &str) {
     let resumed = format!("{first}resume 3 | uniq -c | sort -rn | wc -l");
     let (mut a, mut b, mut c) = (Vec::new(), Vec::new(), Vec::new());
     for _ in 0..ROUNDS {
-        a.push(time(pitot, "on", &first));
-        b.push(time(pitot, "on", &rerun));
-        c.push(time(pitot, "on", &resumed));
+        a.push(time(pitot, "on", &first, false));
+        b.push(time(pitot, "on", &rerun, false));
+        c.push(time(pitot, "on", &resumed, false));
     }
     println!("\n| editing the end of a pipeline | total time |");
     println!("|---|---:|");
