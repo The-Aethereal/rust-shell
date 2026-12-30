@@ -1,5 +1,6 @@
 //! Interactive input: line editing, history and completion, using rustyline.
 
+use crate::ast::Bytes;
 use crate::builtins;
 use rustyline::completion::{Completer, FilenameCompleter, Pair};
 use rustyline::error::ReadlineError;
@@ -8,12 +9,14 @@ use rustyline::hint::Hinter;
 use rustyline::history::FileHistory;
 use rustyline::validate::Validator;
 use rustyline::{Behavior, CompletionType, Config, Context, Editor, Helper};
-use std::collections::BTreeSet;
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::io::IsTerminal;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 pub enum Line {
     Text(String),
@@ -44,6 +47,7 @@ impl LineEditor {
         editor.set_helper(Some(ShellHelper {
             files: FilenameCompleter::new(),
             path: Vec::new(),
+            programs: RefCell::default(),
         }));
         if let Some(file) = &history {
             let _ = editor.load_history(file); // absent on the first run
@@ -70,6 +74,7 @@ impl LineEditor {
     pub fn read_line(&mut self, prompt: &str, path: &[u8]) -> Line {
         if let Some(helper) = self.editor.helper_mut() {
             helper.path = path.to_vec();
+            helper.programs.get_mut().checked = false;
         }
         match self.editor.readline(prompt) {
             Ok(line) => Line::Text(line),
@@ -104,6 +109,7 @@ fn escape_rest(line: &str, start: usize, name: &str) -> String {
 struct ShellHelper {
     files: FilenameCompleter,
     path: Vec<u8>,
+    programs: RefCell<Programs>,
 }
 
 impl Helper for ShellHelper {}
@@ -124,7 +130,8 @@ impl Completer for ShellHelper {
     ) -> rustyline::Result<(usize, Vec<Pair>)> {
         if let Some(start) = command_start(&line[..pos]) {
             let prefix = &line[start..pos];
-            let pairs = commands(&self.path, prefix)
+            let found = self.programs.borrow_mut().matching(&self.path, prefix);
+            let pairs = found
                 .into_iter()
                 .map(|name| Pair {
                     replacement: format!("{name} "),
@@ -152,24 +159,69 @@ fn command_start(before: &str) -> Option<usize> {
     (is_command && !before[start..].contains('/')).then_some(start)
 }
 
-fn commands(path: &[u8], prefix: &str) -> BTreeSet<String> {
-    let mut found: BTreeSet<String> = builtins::names()
-        .filter(|n| n.starts_with(prefix))
-        .map(String::from)
-        .collect();
-    for dir in path.split(|&c| c == b':') {
-        let entries = std::fs::read_dir(OsStr::from_bytes(dir));
-        for entry in entries.into_iter().flatten().flatten() {
-            if let Ok(name) = entry.file_name().into_string()
-                && name.starts_with(prefix)
-                && std::fs::metadata(entry.path())
-                    .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-            {
-                found.insert(name);
-            }
+/// The names in the directories of `$PATH`, kept between completions. In WSL,
+/// `$PATH` usually has dozens of Windows directories, where listing one takes
+/// milliseconds.
+#[derive(Default)]
+struct Programs {
+    dirs: HashMap<Bytes, Listing>,
+    /// The listings have been compared with the disk for this command line.
+    checked: bool,
+}
+
+struct Listing {
+    /// Changes when a file is added or removed. `None` if the directory cannot
+    /// be read, so that it is tried again.
+    modified: Option<SystemTime>,
+    /// Each name, and whether it has been seen to be an executable file.
+    names: Vec<(String, bool)>,
+}
+
+impl Listing {
+    fn read(dir: &OsStr, modified: Option<SystemTime>) -> Listing {
+        let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+        let names = entries.filter_map(|e| Some((e.file_name().into_string().ok()?, false)));
+        Listing {
+            modified,
+            names: names.collect(),
         }
     }
-    found
+}
+
+impl Programs {
+    /// The builtins and programs whose names start with `prefix`.
+    fn matching(&mut self, path: &[u8], prefix: &str) -> BTreeSet<String> {
+        let builtins = builtins::names().filter(|n| n.starts_with(prefix));
+        let mut found: BTreeSet<String> = builtins.map(String::from).collect();
+        for dir in path.split(|&c| c == b':') {
+            let name = OsStr::from_bytes(dir);
+            if !self.checked || !self.dirs.contains_key(dir) {
+                let modified = std::fs::metadata(name).and_then(|m| m.modified()).ok();
+                let known = self.dirs.get(dir).and_then(|l| l.modified);
+                if modified.is_none() || known != modified {
+                    self.dirs
+                        .insert(dir.to_vec(), Listing::read(name, modified));
+                }
+            }
+            let Some(listing) = self.dirs.get_mut(dir) else {
+                continue;
+            };
+            for (file, is_program) in &mut listing.names {
+                if file.starts_with(prefix) && !found.contains(file) {
+                    *is_program = *is_program || is_executable(&Path::new(name).join(&file));
+                    if *is_program {
+                        found.insert(file.clone());
+                    }
+                }
+            }
+        }
+        self.checked = true;
+        found
+    }
+}
+
+fn is_executable(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
 #[cfg(test)]
@@ -203,9 +255,39 @@ mod tests {
 
     #[test]
     fn commands_come_from_builtins_and_path() {
-        let found = commands(b"/bin:/usr/bin", "ec");
+        let mut programs = Programs::default();
+        let found = programs.matching(b"/bin:/usr/bin", "ec");
         assert!(found.contains("echo"));
-        assert!(commands(b"/bin:/usr/bin", "s").contains("sh"));
-        assert!(commands(b"", "nosuch").is_empty());
+        assert!(programs.matching(b"/bin:/usr/bin", "s").contains("sh"));
+        assert!(programs.matching(b"", "nosuch").is_empty());
+    }
+
+    #[test]
+    fn remembered_programs_follow_the_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().as_os_str().as_bytes();
+        let add = |name: &str, mode| {
+            let file = dir.path().join(name);
+            std::fs::write(&file, "").unwrap();
+            std::fs::set_permissions(&file, PermissionsExt::from_mode(mode)).unwrap();
+        };
+        let mut programs = Programs::default();
+        let mut next_line = || {
+            programs.checked = false;
+            programs
+                .matching(path, "zz-")
+                .into_iter()
+                .collect::<Vec<_>>()
+        };
+        add("zz-a", 0o755);
+        add("zz-b", 0o644);
+        assert_eq!(next_line(), ["zz-a"]);
+        std::thread::sleep(std::time::Duration::from_millis(20)); // a later timestamp
+        add("zz-c", 0o755);
+        add("zz-b", 0o755); // does not change the directory
+        assert_eq!(next_line(), ["zz-a", "zz-b", "zz-c"]);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::remove_file(dir.path().join("zz-a")).unwrap();
+        assert_eq!(next_line(), ["zz-b", "zz-c"]);
     }
 }
