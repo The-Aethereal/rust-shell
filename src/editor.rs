@@ -3,6 +3,7 @@
 use crate::ast::Bytes;
 use crate::builtins;
 use crate::exec::warn;
+use nix::unistd::{AccessFlags, access};
 use rustyline::completion::{Completer, FilenameCompleter, Pair};
 use rustyline::error::ReadlineError;
 use rustyline::highlight::Highlighter;
@@ -15,7 +16,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::io::{ErrorKind, IsTerminal};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -51,15 +52,26 @@ impl LineEditor {
             programs: RefCell::default(),
         }));
         if let Some(file) = &history {
-            match editor.load_history(file) {
-                Err(ReadlineError::Io(e)) if e.kind() == ErrorKind::NotFound => {} // first run
-                Err(e) => {
-                    // Adding to a file that cannot be read would fail each time.
-                    let file = file.display();
-                    warn(&format!("the history is not saved: {file}: {e}"));
-                    history = None;
-                }
-                Ok(()) => {}
+            let writable = |path: &Path| match access(path, AccessFlags::W_OK) {
+                Ok(()) => None,
+                Err(e) => Some(crate::sys::reason(e)),
+            };
+            let problem = match editor.load_history(file) {
+                // The first run: is there a directory to put it into?
+                Err(ReadlineError::Io(e)) if e.kind() == ErrorKind::NotFound => file
+                    .parent()
+                    .and_then(|dir| match dir.as_os_str().is_empty() {
+                        true => writable(Path::new(".")),
+                        false => writable(dir),
+                    }),
+                // Adding to a file that cannot be read would fail each time.
+                Err(e) => Some(e.to_string()),
+                Ok(()) => writable(file),
+            };
+            if let Some(why) = problem {
+                let file = file.display();
+                warn(&format!("the history is not saved: {file}: {why}"));
+                history = None;
             }
         }
         Ok(LineEditor { editor, history })
@@ -180,19 +192,24 @@ struct Programs {
 }
 
 struct Listing {
-    /// Changes when a file is added or removed. `None` if the directory cannot
-    /// be read, so that it is tried again.
-    modified: Option<SystemTime>,
+    /// Changes when a file is added or removed, or when the entry in `$PATH`
+    /// leads to another directory. `None` if the directory cannot be read, so
+    /// that it is tried again.
+    version: Option<Version>,
     /// Each name, and whether it has been seen to be an executable file.
     names: Vec<(String, bool)>,
 }
 
+/// Device, inode and time of the last change. The time alone would not do: in
+/// some package managers, every directory has the same.
+type Version = (u64, u64, SystemTime);
+
 impl Listing {
-    fn read(dir: &OsStr, modified: Option<SystemTime>) -> Listing {
+    fn read(dir: &OsStr, version: Option<Version>) -> Listing {
         let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
         let names = entries.filter_map(|e| Some((e.file_name().into_string().ok()?, false)));
         Listing {
-            modified,
+            version,
             names: names.collect(),
         }
     }
@@ -206,11 +223,11 @@ impl Programs {
         for dir in path.split(|&c| c == b':') {
             let name = OsStr::from_bytes(dir);
             if !self.checked || !self.dirs.contains_key(dir) {
-                let modified = std::fs::metadata(name).and_then(|m| m.modified()).ok();
-                let known = self.dirs.get(dir).and_then(|l| l.modified);
-                if modified.is_none() || known != modified {
-                    self.dirs
-                        .insert(dir.to_vec(), Listing::read(name, modified));
+                let meta = std::fs::metadata(name).ok();
+                let version = meta.and_then(|m| Some((m.dev(), m.ino(), m.modified().ok()?)));
+                let known = self.dirs.get(dir).and_then(|l| l.version);
+                if version.is_none() || known != version {
+                    self.dirs.insert(dir.to_vec(), Listing::read(name, version));
                 }
             }
             let Some(listing) = self.dirs.get_mut(dir) else {
@@ -270,6 +287,27 @@ mod tests {
         assert!(found.contains("echo"));
         assert!(programs.matching(b"/bin:/usr/bin", "s").contains("sh"));
         assert!(programs.matching(b"", "nosuch").is_empty());
+    }
+
+    /// Nix gives all directories the same time and switches a symbolic link.
+    #[test]
+    fn remembered_programs_belong_to_one_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let link = temp.path().join("profile");
+        let mut programs = Programs::default();
+        for (dir, program) in [("one", "zz-one"), ("two", "zz-two")] {
+            let dir = temp.path().join(dir);
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join(program), "").unwrap();
+            std::fs::set_permissions(dir.join(program), PermissionsExt::from_mode(0o755)).unwrap();
+            let same = std::fs::File::open(&dir).unwrap();
+            same.set_modified(SystemTime::UNIX_EPOCH).unwrap();
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(&dir, &link).unwrap();
+            programs.checked = false;
+            let found = programs.matching(link.as_os_str().as_bytes(), "zz-");
+            assert_eq!(found.into_iter().collect::<Vec<_>>(), [program]);
+        }
     }
 
     #[test]

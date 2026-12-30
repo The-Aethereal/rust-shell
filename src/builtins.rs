@@ -480,15 +480,19 @@ fn resume_job(sh: &mut Shell, args: &[Bytes], io: &Fds, name: &str, foreground: 
     sh.continue_job(id, foreground)
 }
 
-/// `kill [-s NAME | -NAME | -NUMBER] TARGET...`, built in so that a target can
-/// be a job, as in `kill %1`.
+/// Whether the shell runs this command itself. `kill` is only needed for jobs.
+/// Without one, the program of that name knows more signals and options.
+pub fn handles(argv: &[Bytes]) -> bool {
+    let job = |a: &Bytes| a.starts_with(b"%");
+    argv.first()
+        .is_some_and(|name| find(name).is_some() && (name != b"kill" || argv.iter().any(job)))
+}
+
+/// `kill [-s NAME | -NAME | -NUMBER] TARGET...`, where a target is a job, as in
+/// `kill %1`, or a process.
 fn kill(sh: &mut Shell, args: &[Bytes], io: &Fds) -> i32 {
     let words: Vec<_> = args.iter().map(|a| text(a)).collect();
     let words: Vec<&str> = words.iter().map(AsRef::as_ref).collect();
-    if words == ["-l"] {
-        let names: Vec<&str> = Signal::iterator().map(|s| &s.as_str()[3..]).collect();
-        return print(io, "kill", names.join(" ") + "\n");
-    }
     let (name, targets) = match words.as_slice() {
         ["-s", name, rest @ ..] => (*name, rest),
         ["--", ..] => ("TERM", words.as_slice()),
@@ -514,15 +518,18 @@ fn kill(sh: &mut Shell, args: &[Bytes], io: &Fds) -> i32 {
     status
 }
 
-/// Accepts `9`, `KILL` and `SIGKILL`. `Some(None)` is 0, which only checks
-/// whether the process exists.
+/// Accepts `9`, `KILL`, `SIGKILL` and `kill`. `Some(None)` is 0, which only
+/// checks whether the process exists.
 fn parse_signal(name: &str) -> Option<Option<Signal>> {
     if name == "0" {
         return Some(None);
     }
     let found = match name.parse::<i32>() {
         Ok(number) => Signal::try_from(number),
-        Err(_) => format!("SIG{}", name.trim_start_matches("SIG")).parse(),
+        Err(_) => {
+            let name = name.to_ascii_uppercase();
+            format!("SIG{}", name.trim_start_matches("SIG")).parse()
+        }
     };
     found.ok().map(Some)
 }
@@ -533,7 +540,8 @@ fn kill_one(sh: &Shell, target: &str, signal: Option<Signal>) -> Result<(), Stri
         let pid = target.parse().map_err(|_| "not a process ID or %job")?;
         return send(pid, signal);
     }
-    let id = sh.jobs.find(Some(target)).map_err(|_| "no such job")?;
+    let id = sh.jobs.find(Some(target));
+    let id = id.map_err(|e| e.replace(&format!("{target}: "), ""))?;
     let job = sh.jobs.get(id).ok_or("no such job")?;
     // With job control, a negative number means the whole process group.
     let pids: Vec<i32> = match job.pgid {
@@ -668,7 +676,9 @@ fn last_stages(sh: &mut Shell) -> Result<Vec<Stage>, String> {
     let control = sh.term.is_some();
     while sh.jobs.collect(false, control) == Ok(true) {}
     let Some(last) = &sh.flight.last else {
-        let hint = if sh.flight.enabled {
+        let hint = if sh.flight.skipped {
+            " (pipelines in a subshell are not recorded)"
+        } else if sh.flight.enabled {
             ""
         } else {
             " (the recorder is off; turn it on with `flight on`)"
@@ -795,7 +805,7 @@ mod tests {
 
     #[test]
     fn signals_by_name_and_number() {
-        for name in ["9", "KILL", "SIGKILL"] {
+        for name in ["9", "KILL", "SIGKILL", "kill"] {
             assert_eq!(parse_signal(name), Some(Some(Signal::SIGKILL)), "{name}");
         }
         assert_eq!(parse_signal("0"), Some(None));

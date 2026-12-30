@@ -851,6 +851,15 @@ fn no_files_are_left_in_tmpdir() {
 
 // Settings.
 
+/// Not an older pipeline in place of the one that was asked about.
+#[test]
+fn a_subshell_says_that_it_does_not_record() {
+    let out = sh_recorded("seq 3 | tail -1\neval 'seq 9 | wc -l >/dev/null; peek 1' | cat\n");
+    assert_eq!(out.stdout, "3\n");
+    let message = "no pipeline has been recorded (pipelines in a subshell are not recorded)\n";
+    assert!(out.stderr.ends_with(message), "{}", out.stderr);
+}
+
 #[test]
 fn a_report_in_a_pipeline_knows_that_the_recorder_is_on() {
     let out = sh_recorded("flight | cat\nseq 3 | tail -1\nflight | cat\n");
@@ -954,6 +963,14 @@ fn a_file_size_limit_of_zero_does_not_kill_the_shell() {
         out.stderr
     );
     assert!(out.stderr.contains("not recording"), "{}", out.stderr);
+
+    // Whoever starts the shell may have the signal ignored.
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", "trap '' XFSZ; ulimit -f 0; exec \"$0\""])
+        .arg(shell());
+    cmd.current_dir(dir.path());
+    let script = "head -c 9 /dev/zero >f 2>/dev/null\necho $?\n";
+    assert_eq!(run_command(cmd, script.as_bytes()).stdout, "1\n");
 }
 
 /// When a relay dies its readers see an ordinary end-of-file, and exit with 0.

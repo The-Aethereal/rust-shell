@@ -226,12 +226,14 @@ const SHELL_SIGNALS: [Signal; 6] = [
     Signal::SIGTTOU,
 ];
 
-fn set_handler(signal: Signal, handler: SigHandler) {
+/// Returns the handler that was there before.
+fn set_handler(signal: Signal, handler: SigHandler) -> Option<SigHandler> {
     // No SA_RESTART: a blocked system call must return EINTR on Ctrl-C.
     let action = SigAction::new(handler, SaFlags::empty(), SigSet::empty());
     // SAFETY: the only handlers ever installed are the two above, which are
     // async-signal-safe. Failure is impossible for these signal numbers.
-    let _ = unsafe { sigaction(signal, &action) };
+    let old = unsafe { sigaction(signal, &action) };
+    old.ok().map(|old| old.handler())
 }
 
 pub fn ignore(signal: Signal) {
@@ -247,12 +249,24 @@ pub fn install_shell_signals() {
     set_handler(Signal::SIGINT, SigHandler::Handler(on_sigint));
 }
 
+static FILE_SIZE_IGNORED: AtomicBool = AtomicBool::new(false);
+
+/// Ignores SIGXFSZ in the shell, and remembers whether it was ignored before.
+pub fn ignore_file_size_signal() {
+    let old = set_handler(Signal::SIGXFSZ, SigHandler::SigIgn);
+    let ignored = matches!(old, Some(SigHandler::SigIgn));
+    FILE_SIZE_IGNORED.store(ignored, Ordering::Relaxed);
+}
+
 /// Gives a child the default signal behaviour. Ignored signals survive `exec`,
 /// so this must happen before it. The shell itself always ignores SIGPIPE (the
-/// Rust runtime does that at startup) and SIGXFSZ (see `main`).
+/// Rust runtime does that at startup) and SIGXFSZ. Only for the second it is
+/// known whether whoever started the shell had it ignored.
 pub fn reset_signals(interactive: bool) {
     set_default(Signal::SIGPIPE);
-    set_default(Signal::SIGXFSZ);
+    if !FILE_SIZE_IGNORED.load(Ordering::Relaxed) {
+        set_default(Signal::SIGXFSZ);
+    }
     if interactive {
         SHELL_SIGNALS.into_iter().for_each(set_default);
     }

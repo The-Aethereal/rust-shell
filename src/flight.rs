@@ -22,6 +22,8 @@ pub struct Flight {
     /// Bytes to keep per link. With 0, only the numbers are recorded.
     pub limit: u64,
     pub last: Option<Rc<RefCell<Recording>>>,
+    /// A later pipeline was not recorded because it ran in a subshell.
+    pub skipped: bool,
 }
 
 /// Why a capture is not the full output of the stage that wrote it.

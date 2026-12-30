@@ -14,9 +14,9 @@ use std::borrow::Cow;
 
 /// Words that begin compound commands in POSIX sh. Rejecting them gives a
 /// better message than "if: command not found".
-const RESERVED: [&str; 16] = [
+const RESERVED: [&str; 18] = [
     "if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case", "esac", "{",
-    "}", "[[", "function",
+    "}", "[[", "function", "select", "coproc",
 ];
 
 /// The lines of a command, until it is complete. Adding a line takes time in

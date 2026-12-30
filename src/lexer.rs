@@ -140,6 +140,10 @@ impl Lexer {
                 }
                 if let Some(tok) = tok {
                     let end = self.pos;
+                    let newline = Tok::Op("\n");
+                    if tok == newline && self.toks.last().is_some_and(|t| t.tok == newline) {
+                        continue; // one is enough for any number of blank lines
+                    }
                     self.toks.push(Token { tok, start, end });
                     continue;
                 }
@@ -346,7 +350,10 @@ impl Lexer {
             Some(b'\'' | b'"') if !quoted => return invalid("`$'...'` is not supported"),
             Some(b'{') => {
                 self.pos += 1;
-                let body = self.eat_while(|c| c != b'}');
+                let body = self.eat_while(|c| c != b'}' && c != b'\n');
+                if self.peek() == Some(b'\n') {
+                    return invalid("unclosed `${`"); // no name has a newline
+                }
                 if self.peek().is_none() {
                     return incomplete("unclosed `${`");
                 }

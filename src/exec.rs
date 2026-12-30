@@ -32,9 +32,11 @@ pub struct Shell {
     pub term: Option<Terminal>,
     /// Set by `exit`.
     pub exit: Option<i32>,
-    /// Do not record: the current line started with a space, or this is a
-    /// subshell.
+    /// The current line started with a space: do not record it.
     pub private: bool,
+    /// This is a forked copy of the shell. It does not record, because its
+    /// recordings would be gone when it ends.
+    pub subshell: bool,
     pub history: Vec<String>,
     /// The user was told about stopped jobs, so the next `exit` goes through.
     pub exit_warned: bool,
@@ -145,11 +147,13 @@ impl Shell {
                 enabled: false,
                 limit: flight::DEFAULT_LIMIT,
                 last: None,
+                skipped: false,
             },
             interactive: false,
             term: None,
             exit: None,
             private: false,
+            subshell: false,
             history: Vec::new(),
             exit_warned: false,
             in_pipeline: false,
@@ -208,7 +212,7 @@ impl Shell {
     fn run_pipeline(&mut self, p: &Pipeline) -> i32 {
         let stages = self.expand(p);
         let status = match stages.as_slice() {
-            [only] if only.argv.is_empty() || builtins::find(&only.argv[0]).is_some() => {
+            [only] if only.argv.is_empty() || builtins::handles(&only.argv) => {
                 self.run_in_shell(only)
             }
             _ => match self.launch(&stages, &p.text, false) {
@@ -356,6 +360,11 @@ impl Shell {
             warn(&msg);
             2
         })?;
+        if self.subshell && stages.len() > 1 && !looks_back(&stages[0]) {
+            // `flight` must not show an older pipeline in place of this one.
+            self.flight.last = None;
+            self.flight.skipped = true;
+        }
         let output = output_file(&self.env, stages);
         let (mut plumbing, relay) = self.connect(stages, !base.is_empty(), epoch);
 
@@ -434,11 +443,8 @@ impl Shell {
         resumed: bool,
         epoch: Instant,
     ) -> (Plumbing, Option<Relay>) {
-        let looks_back = matches!(
-            stages[0].argv.first().map(Vec::as_slice),
-            Some(b"peek" | b"flight")
-        );
-        if self.flight.enabled && !self.private && stages.len() > 1 && !looks_back {
+        let wanted = self.flight.enabled && !self.private && !self.subshell;
+        if wanted && stages.len() > 1 && !looks_back(&stages[0]) {
             let mut limits = vec![self.flight.limit; stages.len() - 1];
             if resumed {
                 limits[0] = 0; // this data is already in the reused capture
@@ -500,9 +506,7 @@ impl Shell {
                 let _ = sys::dup_onto(null, 0);
             }
         }
-        // Nobody could ask a subshell for a recording. Whether the recorder is on
-        // stays as it is, because `flight | cat` reports it.
-        self.private = true;
+        self.subshell = true;
     }
 
     /// Runs one pipeline stage in its own process.
@@ -523,10 +527,10 @@ impl Shell {
             sys::exit_now(1);
         }
         self.assign(stage.cmd, true);
-        let Some(name) = stage.argv.first() else {
+        if stage.argv.is_empty() {
             sys::exit_now(0)
-        };
-        if builtins::find(name).is_some() {
+        }
+        if builtins::handles(&stage.argv) {
             let status = builtins::run(self, &stage.argv, &Fds::default());
             sys::exit_now(self.exit.unwrap_or(status));
         }
@@ -659,6 +663,12 @@ impl Shell {
             self.final_status(&job, job.state());
         }
     }
+}
+
+/// These show the last recording and do not replace it.
+fn looks_back(stage: &Stage) -> bool {
+    let name = stage.argv.first().map(Vec::as_slice);
+    matches!(name, Some(b"peek" | b"flight"))
 }
 
 fn cannot_start(e: Errno) -> i32 {

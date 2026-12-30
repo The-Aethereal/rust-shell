@@ -285,7 +285,7 @@ fn kill_sends_signals_to_processes_and_jobs() {
         ("sleep 30 & kill $!; wait $!; echo $?", "143\n"),
         ("sleep 30 & kill -9 $!; wait $!; echo $?", "137\n"),
         (
-            "sleep 30 & kill -s TERM x $! 2>f; echo $?; wait $!; echo $?; grep -c 'kill: x: ' f",
+            "sleep 30 & kill -s TERM x %1 2>f; echo $?; wait $!; echo $?; grep -c 'kill: x: ' f",
             "1\n143\n1\n",
         ),
         (
@@ -293,9 +293,18 @@ fn kill_sends_signals_to_processes_and_jobs() {
             "137\n",
         ),
         ("sleep 30 & kill -0 $! && kill -- $! && echo a; wait", "a\n"),
-        ("kill -l | grep -c 'INT.*KILL'", "1\n"),
+        // What the builtin does not know goes to the program.
         (
-            "kill 2>f || kill %1 2>>f || kill x 2>>f || kill -NO $$ 2>>f || grep -c . f",
+            "kill -l 15; sleep 30 & kill -s term $!; wait $!; echo $?",
+            "TERM\n143\n",
+        ),
+        ("sleep 30 & kill -s term %1; wait $!; echo $?", "143\n"),
+        (
+            "sleep 30 & sleep 31 & kill %sleep 2>f; kill %1 %2; grep -c ambiguous f",
+            "1\n",
+        ),
+        (
+            "kill %1 2>f || kill -NO %1 2>>f || kill -9 x %1 2>>f || grep -c . f",
             "4\n",
         ),
         (
@@ -525,6 +534,9 @@ fn unsupported_syntax_is_refused() {
         ("if true; then ls; fi", "`if`"),
         ("for x in a; do ls; done", "`for`"),
         ("while true; do ls; done", "`while`"),
+        ("select x in a; do ls; done", "`select`"),
+        ("coproc ls", "`coproc`"),
+        ("echo ${x\n}", "unclosed `${`"),
         ("case a in a) ls;; esac", "not supported"),
         ("{ ls; }", "`{`"),
         ("(ls)", "subshells"),
@@ -619,7 +631,7 @@ fn what_cannot_be_redirected_or_understood_is_refused() {
 #[test]
 fn time_grows_in_proportion_to_the_input() {
     type Generate = fn(usize) -> String;
-    let cases: [(&str, Generate); 6] = [
+    let cases: [(&str, Generate); 8] = [
         ("continued lines", |n| format!(": {}\n", "a \\\n".repeat(n))),
         ("a quoted string", |n| {
             format!(": '{}'\n", "some text\n".repeat(n))
@@ -630,6 +642,12 @@ fn time_grows_in_proportion_to_the_input() {
         ("a long list", |n| format!("{}:\n", ": &&\n".repeat(n))),
         ("a long pipeline refused at its end", |n| {
             format!("{}| :\n", ": |\n".repeat(n))
+        }),
+        ("blank lines in a list", |n| {
+            format!(": &&\n{}:\n", "\n".repeat(n))
+        }),
+        ("an unclosed brace", |n| {
+            format!(": ${{x\n{}", ": a\n".repeat(n))
         }),
         ("many commands", |n| ": a b\n".repeat(n)),
     ];
