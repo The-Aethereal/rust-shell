@@ -419,6 +419,23 @@ fn comments_and_line_continuations() {
     ]);
 }
 
+/// Each second line is part of the first or a command of its own, depending on
+/// how many backslashes come before it.
+#[test]
+fn only_an_unescaped_backslash_continues_a_line() {
+    check(&[
+        ("echo a\\\necho b", "aecho b\n"),
+        ("echo a\\\\\necho b", "a\\\nb\n"),
+        ("echo a\\\\\\\necho b", "a\\echo b\n"),
+        ("echo a\\\\\\\\\necho b", "a\\\\\nb\n"),
+        ("echo \"a\\\\\\\nb\"", "a\\b\n"),
+        ("echo a # b \\\necho c", "a\nc\n"),
+        ("echo a\\\\\\\n", "a\\\n"), // nothing follows
+        ("echo a\\\n\\\n", "a\n"),
+        ("echo a\\\\\n\\\n", "a\\\n"),
+    ]);
+}
+
 #[test]
 fn a_line_continuation_can_split_an_operator() {
     check(&[("true &\\\n& echo a", "a\n")]);

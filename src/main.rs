@@ -124,9 +124,16 @@ impl Shell {
             }
             let Some(line) = input.next_line(self, &source) else {
                 if !source.is_empty() {
-                    // An escaped newline at the very end continues nothing.
-                    let text = source.strip_suffix(b"\\\n").unwrap_or(&source);
-                    match parser::parse(text) {
+                    // Escaped newlines at the very end continue nothing.
+                    let mut text = source.as_slice();
+                    let mut parsed = parser::parse(text);
+                    while let Err(SyntaxError::Incomplete(_)) = parsed
+                        && let Some(rest) = text.strip_suffix(b"\\\n")
+                    {
+                        text = rest;
+                        parsed = parser::parse(text);
+                    }
+                    match parsed {
                         Ok(items) => self.run(&items),
                         Err(e) => {
                             warn(&e.to_string());

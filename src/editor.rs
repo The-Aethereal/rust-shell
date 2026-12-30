@@ -83,11 +83,13 @@ fn escape_rest(line: &str, start: usize, name: &str) -> String {
         return name.to_string();
     }
     let mut out = String::new();
+    let mut escaped = false;
     for c in name.chars() {
-        if "()*?[]#".contains(c) && !out.ends_with('\\') {
+        if "()*?[]#".contains(c) && !escaped {
             out.push('\\');
         }
         out.push(c);
+        escaped = c == '\\' && !escaped;
     }
     out
 }
@@ -181,6 +183,15 @@ mod tests {
         ] {
             assert_eq!(command_start(line), want, "{line:?}");
         }
+    }
+
+    #[test]
+    fn a_backslash_in_a_file_name_does_not_escape_what_follows() {
+        assert_eq!(escape_rest("cat a", 4, "a[1]"), r"a\[1\]");
+        // rustyline has already escaped the backslash that is in the name.
+        assert_eq!(escape_rest("cat a", 4, r"a\\(b"), r"a\\\(b");
+        assert_eq!(escape_rest("cat a", 4, r"a\(b"), r"a\(b");
+        assert_eq!(escape_rest("cat \"a", 5, "a(b"), "a(b");
     }
 
     #[test]

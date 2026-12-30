@@ -493,6 +493,15 @@ fn an_unclosed_quote_continues_on_the_next_line() {
     assert_eq!(p.expect("$ ").matches("one\r\ntwo three\r\n").count(), 1);
 }
 
+#[test]
+fn a_comment_that_ends_in_a_backslash_is_not_continued() {
+    let mut p = Pty::start();
+    p.line("echo a # note \\");
+    p.expect("\r\n"); // the end of the echoed line
+    let out = p.expect("$ ");
+    assert!(out.contains("a\r\n") && !out.contains("> "), "{out}");
+}
+
 /// Input typed while a command runs waits for the shell.
 #[test]
 fn lines_typed_ahead_all_run() {
