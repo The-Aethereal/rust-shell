@@ -290,10 +290,12 @@ pub fn plain(w: &Word) -> Option<&[u8]> {
 
 /// The text of a word that needs no expansion, quoted or not.
 fn literal(w: &Word) -> Option<Cow<'_, [u8]>> {
-    let text = |part| match part {
-        &Part::Lit { ref text, .. } => Some(text.as_slice()),
-        Part::Param { .. } => None,
-    };
+    fn text(part: &Part) -> Option<&[u8]> {
+        match part {
+            Part::Lit { text, .. } => Some(text),
+            Part::Param { .. } => None,
+        }
+    }
     if let [only] = w.0.as_slice() {
         return text(only).map(Cow::Borrowed); // by far the most common
     }
