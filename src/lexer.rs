@@ -44,9 +44,9 @@ pub struct Token {
 }
 
 // Longest first, so that `&&` is not read as two `&`.
-const OPERATORS: [&str; 20] = [
-    "<<", "<>", "<(", ">(", "&>", "&&", "||", ">>", ">&", "<&", ">|", ";;", "|", "&", ";", "<",
-    ">", "\n", "(", ")",
+const OPERATORS: [&str; 21] = [
+    "<<", "<>", "<(", ">(", "&>>", "&>", "&&", "||", ">>", ">&", "<&", ">|", ";;", "|", "&", ";",
+    "<", ">", "\n", "(", ")",
 ];
 
 /// Holds the source of one command and turns it into tokens.
@@ -122,6 +122,9 @@ impl Lexer {
                         "<<" => return invalid("here-documents (`<<`) are not supported"),
                         "<>" => return invalid("`<>` is not supported"),
                         "<(" | ">(" => return invalid("process substitution is not supported"),
+                        "&>>" => {
+                            return invalid("`&>>` is not supported (use `>>file 2>&1`)");
+                        }
                         // To sh this is `&` and then `>`, which is never what is
                         // meant.
                         "&>" => return invalid("`&>` is not supported (use `>file 2>&1`)"),
@@ -152,9 +155,6 @@ impl Lexer {
             if result.is_err() || self.joins_next_line {
                 self.word = Some(word);
                 return result;
-            }
-            if has_braces(&word.text.0) {
-                return invalid("brace expansion is not supported (quote the `{`)");
             }
             self.toks.push(Token {
                 tok: Tok::Word(Word(word.text.0)),
@@ -374,37 +374,6 @@ impl Lexer {
     }
 }
 
-/// Whether bash would expand braces in this word, as in `a{b,c}` or `{1..3}`.
-/// sh takes them as they are, but someone who types them expects more. `{}` and
-/// `HEAD@{1}` mean the same everywhere.
-fn has_braces(parts: &[Part]) -> bool {
-    let mut open = false;
-    let mut list = false;
-    let mut last = 0;
-    for part in parts {
-        let Part::Lit {
-            text,
-            quoted: false,
-        } = part
-        else {
-            last = 0;
-            continue;
-        };
-        for &c in text {
-            match c {
-                b'{' => (open, list) = (true, false),
-                b',' => list |= open,
-                b'.' => list |= open && last == b'.',
-                b'}' if list => return true,
-                b'}' => open = false,
-                _ => {}
-            }
-            last = c;
-        }
-    }
-    false
-}
-
 fn special_param(c: u8) -> Option<Param> {
     Some(match c {
         b'?' => Param::Status,
@@ -570,22 +539,12 @@ mod tests {
         }
         for src in [
             "a << b", "$(ls)", "`ls`", "${a:-b}", "a\0b", "$-", "$[1]", "$'a'", "a$\"b\"", "a &>b",
-            "a <(b)", "{a,b}", "a{,b}c", "{1..3}", "{$x,'b'}", "{a}{b,c}",
+            "a <(b)",
         ] {
             assert!(
                 matches!(lex(src.as_bytes()), Err(SyntaxError::Invalid(_))),
                 "{src}"
             );
-        }
-    }
-
-    #[test]
-    fn braces_that_expand_to_nothing_else_are_plain_text() {
-        for src in [
-            "{}", "HEAD@{1}", "{a}", "'{a,b}'", "\\{a,b}", "{a','b}", "a,b", "}a,b{", "{1.3}",
-            "\"$'\"",
-        ] {
-            assert_eq!(toks(src).len(), 1, "{src}");
         }
     }
 

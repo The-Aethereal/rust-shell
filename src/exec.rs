@@ -42,6 +42,11 @@ pub struct Shell {
     pub in_pipeline: bool,
     /// How many `.` and `eval` commands are being run inside each other.
     pub nesting: usize,
+    /// Something was refused, so the rest of the line must not run.
+    pub abandoned: bool,
+    /// Set by a special builtin that failed. That ends a script, unless the
+    /// builtin was run by `command`.
+    pub special_failed: bool,
 }
 
 /// The terminal and how the shell wants it configured.
@@ -116,6 +121,15 @@ impl Terminal {
 struct Stage<'a> {
     argv: Vec<Bytes>,
     cmd: &'a Command,
+    /// It was written as `command NAME ...`, which makes a special builtin an
+    /// ordinary one.
+    by_command: bool,
+}
+
+impl Stage<'_> {
+    fn is_special(&self) -> bool {
+        !self.by_command && self.argv.first().is_some_and(|n| builtins::is_special(n))
+    }
 }
 
 pub fn warn(msg: &str) {
@@ -140,6 +154,8 @@ impl Shell {
             exit_warned: false,
             in_pipeline: false,
             nesting: 0,
+            abandoned: false,
+            special_failed: false,
         }
     }
 
@@ -157,21 +173,24 @@ impl Shell {
     }
 
     /// Ends a script after an error that leaves the rest without a meaning. At a
-    /// prompt the user can see the message and decide.
+    /// prompt it only ends the line: after `$x -e; rm -r build` failed to turn on
+    /// `-e`, the user must be able to decide.
     pub fn give_up(&mut self) {
-        if !self.interactive {
+        if self.interactive {
+            self.abandoned = true;
+        } else {
             self.exit = Some(2);
         }
     }
 
-    /// After `exit`, or Ctrl-C, which abandons the whole line and not just the
-    /// command that was running.
+    /// After `exit`, after something was refused, or after Ctrl-C, which abandons
+    /// the whole line and not just the command that was running.
     pub fn must_stop(&mut self) -> bool {
         if self.interactive && sys::interrupted() {
             self.env.status = 128 + libc::SIGINT;
             return true;
         }
-        self.exit.is_some()
+        self.exit.is_some() || self.abandoned
     }
 
     fn run_and_or(&mut self, list: &AndOr) {
@@ -207,11 +226,23 @@ impl Shell {
     fn expand<'a>(&self, p: &'a Pipeline) -> Vec<Stage<'a>> {
         let expand = |cmd: &'a Command| {
             let mut argv = expand::command(&self.env, &cmd.words);
-            // `command NAME` skips functions, and there are none.
-            while argv.len() > 1 && argv[0] == b"command" && !argv[1].starts_with(b"-") {
-                argv.remove(0);
+            let mut by_command = false;
+            while argv.len() > 1 && argv[0] == b"command" {
+                let skip = if argv[1] == b"--" && argv.len() > 2 {
+                    2
+                } else if argv[1].starts_with(b"-") {
+                    break; // an option, for the builtin
+                } else {
+                    1
+                };
+                argv.drain(..skip);
+                by_command = true;
             }
-            Stage { argv, cmd }
+            Stage {
+                argv,
+                cmd,
+                by_command,
+            }
         };
         p.commands.iter().map(expand).collect()
     }
@@ -219,24 +250,38 @@ impl Shell {
     /// Runs a builtin, or a command with only assignments and redirections,
     /// in the shell process itself.
     fn run_in_shell(&mut self, stage: &Stage) -> i32 {
+        let first = stage.argv.first();
+        if !stage.cmd.redirs.is_empty()
+            && let Some(name) = first.filter(|n| builtins::runs_text(n))
+        {
+            // The shell's own descriptors never change, so there is no way to
+            // redirect the commands in the text. Said before a file is emptied.
+            let name = String::from_utf8_lossy(name);
+            warn(&format!("{name}: cannot be redirected here"));
+            self.give_up();
+            return 2;
+        }
         let Some(fds) = Fds::open(&self.env, &stage.cmd.redirs) else {
             // POSIX: for a special builtin this error ends a script.
-            let special = stage.argv.first().is_some_and(|n| builtins::is_special(n));
-            if special {
+            if stage.is_special() {
                 self.give_up();
+                return 2;
             }
-            return if special { 2 } else { 1 };
+            return 1;
         };
-        let Some(name) = stage.argv.first() else {
+        if first.is_none() {
             self.assign(stage.cmd, false);
             return 0;
-        };
+        }
         let names = stage.cmd.assigns.iter().map(|(name, _)| name);
         let saved: Vec<_> = names.map(|n| (n, self.env.save(n))).collect();
         self.assign(stage.cmd, true);
         let status = builtins::run(self, &stage.argv, &fds);
+        if std::mem::take(&mut self.special_failed) && stage.is_special() {
+            self.give_up();
+        }
         // POSIX: assignments before a special builtin stay in effect.
-        if !builtins::is_special(name) {
+        if !stage.is_special() {
             for (name, var) in saved {
                 self.env.restore(name, var);
             }
@@ -415,7 +460,7 @@ impl Shell {
         if !is_resume(&stages[0]) || stages.len() == 1 {
             return Ok(Vec::new());
         }
-        builtins::resume_source(self, &stages[0].argv)
+        builtins::resume_source(self, &stages[0].argv[1..])
     }
 
     /// Puts a child in its job's process group. Parent and child both do this,

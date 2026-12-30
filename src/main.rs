@@ -158,6 +158,7 @@ impl Shell {
         let mut source = Source::default();
         while self.exit.is_none() {
             if source.text().is_empty() && !nested {
+                self.abandoned = false;
                 self.report_jobs();
             }
             let Some(line) = input.next_line(self, source.text()) else {
@@ -202,7 +203,7 @@ impl Shell {
                         self.exit_warned = false;
                     }
                     if nested && self.must_stop() {
-                        break; // Ctrl-C ends the text and the line it is part of
+                        break; // the text, and then the line it is part of
                     }
                 }
             }

@@ -612,6 +612,25 @@ fn a_limit_keeps_a_prefix() {
     r.assert_note("peek 2 is incomplete: stage 1's output was incomplete");
 }
 
+/// The shell cannot see this `resume` before it starts the pipeline.
+#[test]
+fn a_hidden_resume_refuses_incomplete_data_too() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("s"), "resume 1\n").unwrap();
+    for hidden in ["eval 'resume 1'", ". ./s"] {
+        let script = format!("flight limit 1K\nseq 1000 | tail -1\n{hidden} | cat\n");
+        let out = run_in(dir.path(), &script);
+        assert_eq!(out.stdout, "1000\n", "{hidden}");
+        assert!(
+            out.stderr.contains("resume: incomplete: kept"),
+            "{}",
+            out.stderr
+        );
+        let out = run_in(dir.path(), &format!("seq 3 | cat >f\n{hidden} | cat\n"));
+        assert_eq!((&*out.stdout, &*out.stderr), ("1\n2\n3\n", ""), "{hidden}");
+    }
+}
+
 #[test]
 fn exactly_the_limit_is_complete() {
     let out = sh_recorded("flight limit 6\nseq 3 | cat\npeek 1\nresume 1 | tail -1\n");

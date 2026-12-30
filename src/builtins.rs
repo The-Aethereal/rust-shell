@@ -128,6 +128,21 @@ fn fail(io: &Fds, msg: &str) -> i32 {
     1
 }
 
+/// For a use of a builtin that is not supported. As with syntax, what follows
+/// may rely on it.
+fn refuse(sh: &mut Shell, io: &Fds, msg: &str) -> i32 {
+    io.error(msg);
+    sh.give_up();
+    2
+}
+
+/// For a special builtin that was used correctly and failed.
+fn fail_special(sh: &mut Shell, io: &Fds, msg: &str) -> i32 {
+    io.error(msg);
+    sh.special_failed = true;
+    2
+}
+
 fn usage(io: &Fds, msg: &str) -> i32 {
     io.error(&format!("usage: {msg}"));
     2
@@ -152,10 +167,8 @@ fn exit(sh: &mut Shell, args: &[Bytes], io: &Fds) -> i32 {
                 2
             }
         },
-        _ => {
-            sh.give_up(); // the one thing that is clear is that it should end
-            return usage(io, "exit [N]");
-        }
+        // The one thing that is clear is that it should end.
+        _ => return refuse(sh, io, "usage: exit [N]"),
     };
     if !sh.may_exit() {
         return 1;
@@ -179,8 +192,8 @@ fn type_(sh: &mut Shell, args: &[Bytes], io: &Fds) -> i32 {
     status
 }
 
-/// `command NAME ...` never gets here: without functions to skip it means the
-/// same as `NAME ...`, and is replaced by that when the words are expanded.
+/// `command NAME ...` never gets here: there are no functions to skip, so the
+/// executor drops the word `command` and runs the rest.
 fn command(sh: &mut Shell, args: &[Bytes], io: &Fds) -> i32 {
     match args {
         [] => 0,
@@ -194,48 +207,46 @@ fn command(sh: &mut Shell, args: &[Bytes], io: &Fds) -> i32 {
             }
         }
         [flag, names @ ..] if flag == b"-V" => type_(sh, names, io),
-        _ => usage(io, "command [-v | -V] NAME"),
+        _ => refuse(
+            sh,
+            io,
+            "usage: command [-v | -V] NAME, or command NAME [ARG]...",
+        ),
     }
 }
 
 /// `. FILE` runs the commands in a file as if they had been typed here.
 fn source(sh: &mut Shell, args: &[Bytes], io: &Fds) -> i32 {
     let [name] = args else {
-        return usage(io, ". FILE");
+        return refuse(sh, io, "usage: . FILE (arguments are not supported)");
     };
     let mut path = name.clone();
     if !name.contains(&b'/') {
         // Unlike a command, the file need not be executable. As in bash, the
         // current directory comes last.
         let dirs = sh.env.get(b"PATH").unwrap_or_default();
-        let mut paths = dirs.split(|&c| c == b':').map(|d| [d, b"/", name].concat());
+        let dirs = dirs.split(|&c| c == b':');
+        let mut paths = dirs.map(|d| [if d.is_empty() { b"." } else { d }, b"/", name].concat());
         let is_file = |p: &Bytes| std::path::Path::new(OsStr::from_bytes(p)).is_file();
         path = paths.find(is_file).unwrap_or(path);
     }
     match std::fs::read(OsStr::from_bytes(&path)) {
-        Ok(text) => run_text(sh, ".", text, io),
+        Ok(text) => sh.run_text(text),
         Err(e) => {
             let reason = Errno::from_raw(e.raw_os_error().unwrap_or(0));
-            io.error(&format!("{}: {}", text(name), sys::reason(reason)));
-            sh.give_up();
-            2
+            let msg = format!("{}: {}", text(name), sys::reason(reason));
+            fail_special(sh, io, &msg)
         }
     }
 }
 
-fn eval(sh: &mut Shell, args: &[Bytes], io: &Fds) -> i32 {
-    run_text(sh, "eval", args.join(&b' '), io)
+fn eval(sh: &mut Shell, args: &[Bytes], _: &Fds) -> i32 {
+    sh.run_text(args.join(&b' '))
 }
 
-fn run_text(sh: &mut Shell, name: &str, text: Bytes, io: &Fds) -> i32 {
-    if !io.is_empty() {
-        // The shell's own descriptors never change, so there is no way to
-        // redirect the commands in the text.
-        io.error(&format!("{name}: cannot be redirected here"));
-        sh.give_up();
-        return 2;
-    }
-    sh.run_text(text)
+/// Builtins that run other commands in the shell itself.
+pub fn runs_text(name: &[u8]) -> bool {
+    matches!(name, b"." | b"eval" | b"source")
 }
 
 fn shift(sh: &mut Shell, args: &[Bytes], io: &Fds) -> i32 {
@@ -249,12 +260,8 @@ fn shift(sh: &mut Shell, args: &[Bytes], io: &Fds) -> i32 {
             sh.env.args.drain(1..=n);
             0
         }
-        Some(_) => {
-            io.error("shift: there are not that many arguments");
-            sh.give_up();
-            2
-        }
-        None => usage(io, "shift [N]"),
+        Some(_) => fail_special(sh, io, "shift: there are not that many arguments"),
+        None => refuse(sh, io, "usage: shift [N]"),
     }
 }
 
@@ -273,11 +280,11 @@ fn umask(sh: &mut Shell, args: &[Bytes], io: &Fds) -> i32 {
                 umask(mode);
                 return 0;
             }
-            io.error(&format!("umask: {}: not an octal mask", text(mask)));
-            sh.give_up(); // or files would be created with the wrong mode
-            2
+            // Going on would create files with the wrong mode.
+            let msg = format!("umask: {}: not an octal mask", text(mask));
+            refuse(sh, io, &msg)
         }
-        _ => usage(io, "umask [MASK]"),
+        _ => refuse(sh, io, "usage: umask [MASK]"),
     }
 }
 
@@ -737,8 +744,8 @@ const RESUME_USAGE: &str = "usage: resume [--partial] STAGE | command ...";
 
 /// Checks `resume N` before anything is started, and returns stages 1 to N of
 /// the last recording. Refuses incomplete data unless told otherwise.
-pub fn resume_source(sh: &mut Shell, argv: &[Bytes]) -> Result<Vec<Stage>, String> {
-    let (partial, n) = parse_resume(&argv[1..]).ok_or(RESUME_USAGE)?;
+pub fn resume_source(sh: &mut Shell, args: &[Bytes]) -> Result<Vec<Stage>, String> {
+    let (partial, n) = parse_resume(args).ok_or(RESUME_USAGE)?;
     let fail = |msg| format!("resume: {msg}");
     let mut stages = last_stages(sh).map_err(fail)?;
     let i = stage_index(&stages, &n).map_err(fail)?;
@@ -755,17 +762,23 @@ pub fn resume_source(sh: &mut Shell, argv: &[Bytes]) -> Result<Vec<Stage>, Strin
 }
 
 /// The first stage of `resume N | ...`: feeds the kept data to the new stages.
-/// `resume_source` has already checked the arguments.
+/// Normally `resume_source` has passed before the pipeline was started. It is
+/// asked again for `eval "resume N" | ...`, where the shell could not see this
+/// command, because incomplete data must not get through there either.
 fn resume(sh: &mut Shell, args: &[Bytes], io: &Fds) -> i32 {
-    if sh.in_pipeline
-        && let Some((_, n)) = parse_resume(args)
-        && let Ok(stages) = last_stages(sh)
-        && let Ok(i) = stage_index(&stages, &n)
-    {
-        return copy_capture(&stages[i], io);
+    let stages = if sh.in_pipeline {
+        resume_source(sh, args)
+    } else {
+        Err(RESUME_USAGE.into())
+    };
+    match stages.as_deref() {
+        Ok([.., last]) => copy_capture(last, io),
+        Ok([]) => 2,
+        Err(msg) => {
+            io.error(msg);
+            2
+        }
     }
-    io.error(RESUME_USAGE);
-    2
 }
 
 #[cfg(test)]

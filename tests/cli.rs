@@ -534,6 +534,7 @@ fn unsupported_syntax_is_refused() {
         ("cat <(ls)", "process substitution"),
         ("ls &>f", "`&>`"),
         ("mkdir a{b,c}", "brace expansion"),
+        ("ls &>>f", "use `>>file 2>&1`"),
         ("echo $'a'", "`$'...'`"),
         ("echo $-", "`$-`"),
     ] {
@@ -583,6 +584,7 @@ fn what_cannot_be_redirected_or_understood_is_refused() {
     let dir = Dir::new();
     dir.write("s", "echo in\n");
     dir.write("self", ". ./self\n");
+    dir.write("f", "precious");
     for (script, message) in [
         (". ./s >f; echo no", ".: cannot be redirected here"),
         (
@@ -593,11 +595,17 @@ fn what_cannot_be_redirected_or_understood_is_refused() {
         ("umask 1777; echo no", "umask: 1777: not an octal mask"),
         (". ./self; echo no", "too many `.`"),
         (". ./nosuch; echo no", "./nosuch: No such file or directory"),
+        ("command -p set -e; echo no", "usage: command"),
+        (". ./s argument; echo no", "arguments are not supported"),
+        ("shift x; echo no", "usage: shift"),
+        ("umask 022 x; echo no", "usage: umask"),
     ] {
         let out = dir.run(&["-c", script]);
         assert_eq!((out.stdout.as_str(), out.status), ("", 2), "{script}");
         assert!(out.stderr.contains(message), "{script}: {}", out.stderr);
     }
+    let kept = fs::read_to_string(dir.path.join("f")).unwrap();
+    assert_eq!(kept, "precious"); // refused before the file was emptied
     // In a pipeline the redirection applies to the stage's own process.
     assert_eq!(
         dir.run(&["-c", ". ./s 2>&1 | cat; source s"]).stdout,

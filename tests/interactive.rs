@@ -176,18 +176,27 @@ fn an_error_in_a_sourced_file_does_not_end_the_shell() {
     let mut p = Pty::start();
     let file = p.home.path().join("file");
     std::fs::write(file, "echo in\nset -e\necho n\"\"o\n").unwrap();
-    let refused = "pitot: syntax error: the builtin `set` is not supported\n<2>";
-    assert_eq!(p.run(". ./file"), format!("in\n{refused}"));
-    p.line("set -e; echo n\"\"o");
-    let out = p.expect("$ ");
-    assert!(
-        out.contains("is not supported") && !out.contains("no\r"),
-        "{out}"
-    );
-    assert_eq!(
-        p.run(". ./nosuch"),
-        "pitot: ./nosuch: No such file or directory\n<2>"
-    );
+    // The rest of the line may rely on what was refused, so it does not run.
+    for (line, message) in [
+        (". ./file", "in\r\npitot: syntax error: the builtin `set`"),
+        ("set -e", "the builtin `set` is not supported"),
+        ("x=set; $x -e", "the builtin `set` is not supported"),
+        (
+            "eval 'set -e' || true",
+            "the builtin `set` is not supported",
+        ),
+        (". ./nosuch", "./nosuch: No such file or directory"),
+        ("umask zz", "umask: zz: not an octal mask"),
+    ] {
+        p.line(&format!("{line}; echo n\"\"o"));
+        p.expect("\r\n"); // the end of the echoed line
+        let out = p.expect("$ ");
+        assert!(
+            out.contains(message) && !out.contains("no\r"),
+            "{line}: {out}"
+        );
+        assert_eq!(p.run("echo $?"), "2\n<0>", "{line}");
+    }
     assert_eq!(
         p.run("eval 'exit_status=3; sh -c \"exit $exit_status\"'"),
         "<3>"
