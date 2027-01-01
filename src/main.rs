@@ -24,6 +24,9 @@ use lexer::SyntaxError;
 use nix::errno::Errno;
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::sys::signal::Signal;
+use nix::sys::stat::fstat;
+use nix::unistd::{Whence, lseek};
+use parser::Source;
 use std::ffi::OsStr;
 use std::io::{IsTerminal, Write};
 use std::os::fd::AsFd;
@@ -54,7 +57,10 @@ enum Input {
     Terminal(Box<LineEditor>),
     /// A script or a `-c` string, already in memory, and how much was read.
     Text(Bytes, usize),
-    Stdin,
+    /// Standard input, and whether it is a regular file.
+    Stdin {
+        is_file: bool,
+    },
 }
 
 impl Input {
@@ -68,7 +74,8 @@ impl Input {
                 match editor.read_line(prompt, path) {
                     Line::Text(line) => {
                         // A leading space keeps the whole command private.
-                        let private = [so_far, line.as_bytes()].concat().starts_with(b" ");
+                        let first = so_far.first().or(line.as_bytes().first());
+                        let private = first == Some(&b' ');
                         if !private && !line.trim().is_empty() && editor.remember(&line) {
                             sh.history.push(line.clone());
                         }
@@ -85,14 +92,23 @@ impl Input {
                 *pos += line.len();
                 (!line.is_empty()).then_some(line)
             }
-            // One byte at a time: the commands being run share this input, and
-            // reading ahead would take data meant for them.
-            Input::Stdin => {
+            // The commands being run share this input, and must find it right
+            // after the line that started them. In a file the shell can read
+            // ahead and go back. From anything else it takes one byte at a time.
+            Input::Stdin { is_file } => {
                 let mut line = Bytes::new();
-                let mut byte = [0];
-                while read_byte(&mut byte) {
-                    line.push(byte[0]);
-                    if byte[0] == b'\n' {
+                let mut buf = [0; 4096];
+                let size = if *is_file { buf.len() } else { 1 };
+                while let n @ 1.. = read_input(&mut buf[..size]) {
+                    let newline = buf[..n].iter().position(|&c| c == b'\n');
+                    let used = newline.map_or(n, |i| i + 1);
+                    line.extend_from_slice(&buf[..used]);
+                    if used < n {
+                        #[allow(clippy::cast_possible_wrap)] // at most 4096
+                        let back = -((n - used) as libc::off_t);
+                        let _ = lseek(std::io::stdin(), back, Whence::SeekCur);
+                    }
+                    if newline.is_some() {
                         break;
                     }
                 }
@@ -102,9 +118,10 @@ impl Input {
     }
 }
 
-fn read_byte(byte: &mut [u8; 1]) -> bool {
+/// Returns 0 at the end of the input.
+fn read_input(buf: &mut [u8]) -> usize {
     loop {
-        match nix::unistd::read(std::io::stdin(), byte) {
+        match nix::unistd::read(std::io::stdin(), buf) {
             Err(Errno::EINTR) => {}
             // Whoever started the shell left its input non-blocking.
             Err(Errno::EAGAIN) => {
@@ -112,7 +129,7 @@ fn read_byte(byte: &mut [u8; 1]) -> bool {
                 let mut fds = [PollFd::new(stdin.as_fd(), PollFlags::POLLIN)];
                 let _ = poll(&mut fds, PollTimeout::NONE);
             }
-            result => return result == Ok(1),
+            result => return result.unwrap_or(0),
         }
     }
 }
@@ -137,28 +154,19 @@ impl Shell {
         let prompts = matches!(input, Input::Terminal(_));
         let nested = self.nesting > 0;
         let mut ran = false;
-        let mut source = Bytes::new();
+        let mut source = Source::default();
         while self.exit.is_none() {
-            if source.is_empty() && !nested {
+            if source.text().is_empty() && !nested {
                 self.report_jobs();
             }
-            let Some(line) = input.next_line(self, &source) else {
-                if !source.is_empty() {
-                    // Escaped newlines at the very end continue nothing.
-                    let mut text = source.as_slice();
-                    let mut parsed = parser::parse(text);
-                    while let Err(SyntaxError::Incomplete(_)) = parsed
-                        && let Some(rest) = text.strip_suffix(b"\\\n")
-                    {
-                        text = rest;
-                        parsed = parser::parse(text);
-                    }
-                    match parsed {
+            let Some(line) = input.next_line(self, source.text()) else {
+                if !source.text().is_empty() {
+                    match source.finish() {
                         Ok(items) => self.run(&items),
                         Err(e) => self.refuse(&e),
                     }
                     ran = true;
-                    source.clear();
+                    source = Source::default();
                 } else if !prompts || self.may_exit() {
                     break;
                 }
@@ -169,11 +177,10 @@ impl Shell {
             };
             if line.is_empty() {
                 self.env.status = 130;
-                source.clear();
+                source = Source::default();
                 continue;
             }
-            source.extend(line);
-            match parser::parse(&source) {
+            match source.add(&line) {
                 Err(SyntaxError::Incomplete(_)) => continue,
                 Err(e) => {
                     self.refuse(&e);
@@ -185,7 +192,7 @@ impl Shell {
                 Ok(items) => {
                     ran |= !items.is_empty();
                     if !nested {
-                        self.private = source.starts_with(b" ");
+                        self.private = source.text().starts_with(b" ");
                         sys::set_interrupted(false);
                     }
                     let warned = self.exit_warned;
@@ -198,7 +205,7 @@ impl Shell {
                     }
                 }
             }
-            source.clear();
+            source = Source::default();
         }
         ran
     }
@@ -273,7 +280,9 @@ fn run(mut args: Vec<Bytes>) -> i32 {
             }
         }
     }
-    let mut input = Input::Stdin;
+    let stdin = std::io::stdin();
+    let is_file = fstat(stdin).is_ok_and(|s| s.st_mode & libc::S_IFMT == libc::S_IFREG);
+    let mut input = Input::Stdin { is_file };
     match args.get(1) {
         None if from_argument => {
             warn("-c needs an argument");
@@ -318,7 +327,7 @@ fn run(mut args: Vec<Bytes>) -> i32 {
     // In `pitot | tee log` only the output goes elsewhere.
     let interactive = std::io::stdin().is_terminal()
         && (std::io::stdout().is_terminal() || std::io::stderr().is_terminal());
-    if interactive && matches!(input, Input::Stdin) {
+    if interactive && matches!(input, Input::Stdin { .. }) {
         match start_interactive(&mut sh) {
             Ok(editor) => input = Input::Terminal(Box::new(editor)),
             Err(e) => {

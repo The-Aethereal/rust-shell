@@ -9,7 +9,8 @@
 
 use crate::ast::{AndOr, Command, Connector, Item, Part, Pipeline, Redir, RedirKind, Word};
 use crate::builtins;
-use crate::lexer::{SyntaxError, Tok, Token, is_name, lex};
+use crate::lexer::{Lexer, SyntaxError, Tok, Token, is_name};
+use std::borrow::Cow;
 
 /// Words that begin compound commands in POSIX sh. Rejecting them gives a
 /// better message than "if: command not found".
@@ -18,33 +19,102 @@ const RESERVED: [&str; 16] = [
     "}", "[[", "function",
 ];
 
-pub fn parse(src: &[u8]) -> Result<Vec<Item>, SyntaxError> {
-    let toks = lex(src)?;
-    let mut p = Parser { src, toks, pos: 0 };
-    let mut items = Vec::new();
-    loop {
-        p.skip_newlines();
-        if p.peek().is_none() {
-            return Ok(items);
-        }
-        let list = p.and_or()?;
-        let background = match p.peek() {
-            Some(Tok::Op("&")) => true,
-            Some(Tok::Op(";" | "\n")) | None => false,
-            _ => return Err(p.unexpected()),
-        };
-        p.pos += 1;
-        items.push(Item { list, background });
+/// The lines of a command, until it is complete. Adding a line takes time in
+/// proportion to that line, however many came before it.
+#[derive(Default)]
+pub struct Source {
+    lexer: Lexer,
+    /// Where the `|`, `&&` or `||` is that the last line ended with. All before
+    /// it has been found to be valid.
+    open: Option<usize>,
+}
+
+impl Source {
+    pub fn text(&self) -> &[u8] {
+        &self.lexer.src
     }
+
+    /// Adds a line. `SyntaxError::Incomplete` asks for another one.
+    pub fn add(&mut self, line: &[u8]) -> Result<Vec<Item>, SyntaxError> {
+        self.lexer.add(line)?;
+        if let Some(open) = self.open
+            && let Err(e) = self.parser(open).rest_of_list()
+        {
+            return Err(self.note_open(e));
+        }
+        let result = self.parser(0).program();
+        result.map_err(|e| self.note_open(e))
+    }
+
+    /// For the end of the input: what can be made of the lines so far.
+    pub fn finish(&mut self) -> Result<Vec<Item>, SyntaxError> {
+        self.lexer.finish()?;
+        self.parser(0).program()
+    }
+
+    fn parser(&self, pos: usize) -> Parser<'_> {
+        Parser {
+            src: &self.lexer.src,
+            toks: &self.lexer.toks,
+            pos,
+        }
+    }
+
+    fn note_open(&mut self, error: SyntaxError) -> SyntaxError {
+        let last = |t: &Token| t.tok != Tok::Op("\n");
+        self.open = self.lexer.toks.iter().rposition(last).filter(|&i| {
+            let joins = matches!(self.lexer.toks[i].tok, Tok::Op("|" | "&&" | "||"));
+            joins && matches!(error, SyntaxError::Incomplete(_))
+        });
+        error
+    }
+}
+
+#[cfg(test)]
+pub fn parse(src: &[u8]) -> Result<Vec<Item>, SyntaxError> {
+    Source::default().add(src)
 }
 
 struct Parser<'a> {
     src: &'a [u8],
-    toks: Vec<Token>,
+    toks: &'a [Token],
     pos: usize,
 }
 
 impl Parser<'_> {
+    fn program(&mut self) -> Result<Vec<Item>, SyntaxError> {
+        let mut items = Vec::new();
+        loop {
+            self.skip_newlines();
+            if self.peek().is_none() {
+                return Ok(items);
+            }
+            let list = self.and_or()?;
+            let background = match self.peek() {
+                Some(Tok::Op("&")) => true,
+                Some(Tok::Op(";" | "\n")) | None => false,
+                _ => return Err(self.unexpected()),
+            };
+            self.pos += 1;
+            items.push(Item { list, background });
+        }
+    }
+
+    /// Checks what follows a `|`, `&&` or `||` at the current position.
+    fn rest_of_list(&mut self) -> Result<(), SyntaxError> {
+        if self.eat("|") {
+            self.continue_after("|")?;
+            if self.at_bang() {
+                return Err(self.unexpected());
+            }
+        } else {
+            let op = if self.eat("&&") { "&&" } else { "||" };
+            self.eat("||");
+            self.continue_after(op)?;
+        }
+        self.program().map(drop)
+    }
+
     fn peek(&self) -> Option<&Tok> {
         self.toks.get(self.pos).map(|t| &t.tok)
     }
@@ -113,14 +183,18 @@ impl Parser<'_> {
         Ok(AndOr { first, rest, text })
     }
 
+    fn at_bang(&self) -> bool {
+        matches!(self.peek(), Some(Tok::Word(w)) if plain(w) == Some(b"!"))
+    }
+
     fn pipeline(&mut self) -> Result<Pipeline, SyntaxError> {
-        let negated = matches!(self.peek(), Some(Tok::Word(w)) if plain(w) == Some(b"!"));
+        let negated = self.at_bang();
         self.pos += usize::from(negated);
         let start = self.pos;
         let mut commands = vec![self.command()?];
         while self.eat("|") {
             self.continue_after("|")?;
-            if matches!(self.peek(), Some(Tok::Word(w)) if plain(w) == Some(b"!")) {
+            if self.at_bang() {
                 return Err(self.unexpected()); // `!` applies to whole pipelines
             }
             commands.push(self.command()?);
@@ -215,15 +289,18 @@ pub fn plain(w: &Word) -> Option<&[u8]> {
 }
 
 /// The text of a word that needs no expansion, quoted or not.
-fn literal(w: &Word) -> Option<Vec<u8>> {
-    let text = |part: &Part| match part {
-        Part::Lit { text, .. } => Some(text.clone()),
-        Part::Param { .. } => None,
-    };
-    w.0.iter()
-        .map(text)
-        .collect::<Option<Vec<_>>>()
-        .map(|t| t.concat())
+fn literal(w: &Word) -> Option<Cow<'_, [u8]>> {
+    fn text(part: &Part) -> Option<&[u8]> {
+        match part {
+            Part::Lit { text, .. } => Some(text),
+            Part::Param { .. } => None,
+        }
+    }
+    if let [only] = w.0.as_slice() {
+        return text(only).map(Cow::Borrowed); // by far the most common
+    }
+    let parts: Option<Vec<&[u8]>> = w.0.iter().map(text).collect();
+    parts.map(|p| p.concat().into())
 }
 
 /// Splits `NAME=value`, where the name and `=` must be unquoted.

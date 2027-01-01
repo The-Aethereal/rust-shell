@@ -2,6 +2,7 @@
 
 use crate::flight::Recording;
 use crate::sys;
+use nix::errno::Errno;
 use nix::sys::signal::Signal;
 use nix::sys::termios::Termios;
 use nix::sys::wait::WaitPidFlag;
@@ -175,12 +176,16 @@ pub struct Jobs {
     pub list: Vec<Job>,
     /// Relays that did not end normally.
     failed_relays: Vec<Pid>,
+    /// The system has said that there are no children, and none was started
+    /// since. Saves a system call for every line of a script.
+    childless: bool,
     clock: u64,
 }
 
 impl Jobs {
     /// Adds a job under the lowest free number and returns that number.
     pub fn add(&mut self, mut job: Job) -> usize {
+        self.childless = false;
         // The relay is alive, so a failure noted under its pid belongs to an
         // older one that nobody asked about.
         self.failed_relays.retain(|pid| Some(*pid) != job.relay);
@@ -259,6 +264,9 @@ impl Jobs {
     /// Every wait in the shell goes through here, so a background job that ends
     /// while a foreground job runs is recorded rather than lost.
     pub fn collect(&mut self, block: bool, job_control: bool) -> nix::Result<bool> {
+        if self.childless {
+            return Err(Errno::ECHILD);
+        }
         let mut flags = WaitPidFlag::empty();
         if job_control {
             flags |= WaitPidFlag::WUNTRACED | WaitPidFlag::WCONTINUED;
@@ -266,7 +274,9 @@ impl Jobs {
         if !block {
             flags |= WaitPidFlag::WNOHANG;
         }
-        let Some(change) = sys::wait_any(flags)? else {
+        let change = sys::wait_any(flags);
+        self.childless = matches!(change, Err(Errno::ECHILD));
+        let Some(change) = change? else {
             return Ok(false);
         };
         let state = State::from_wait_status(change.status);
