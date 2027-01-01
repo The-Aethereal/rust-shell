@@ -142,9 +142,11 @@ $ ls | | wc
 pitot: syntax error: unexpected `|`
 $ echo $(date)
 pitot: syntax error: command substitution and arithmetic are not supported
+$ set -e; rm -r build
+pitot: syntax error: the builtin `set` is not supported
 ```
 
-What the shell does not support, it refuses. It never runs a line that it only half understands.
+What the shell does not support, it refuses, whether it is syntax or a missing builtin, and a script ends there. It never runs a line that it only half understands.
 
 ## Build and run
 
@@ -394,6 +396,9 @@ What the recorder is for: changing the last stages of a pipeline whose first sta
 | `wait [%N or PID]` | Wait for background jobs |
 | `cd [-L or -P] [DIR]`, `cd -`, `pwd [-P]` | Change and show the directory |
 | `export`, `unset` | Manage variables |
+| `. FILE` or `source FILE`, `eval` | Run commands from a file or a string in this shell |
+| `command [-v or -V] NAME` | Run NAME, or say what it is |
+| `umask [MASK]`, `shift [N]` | The mode of new files, in octal. Drop script arguments |
 | `echo [-n]`, `type`, `history`, `exit [N]`, `:` | As usual |
 
 ### Language
@@ -425,7 +430,10 @@ What the recorder is for: changing the last stages of a pipeline whose first sta
 
 **The shell**
 - No `if`, loops, functions, subshells, here-documents, arithmetic, `$(...)` or `${name:-default}`. They are refused with an error and never misread.
-- No aliases, no `CDPATH`, and `kill` takes process IDs but not `%1`.
+- These builtins of POSIX sh are missing and refused in the same way: `alias`, `break`, `continue`, `exec`, `fc`, `getopts`, `hash`, `read`, `readonly`, `return`, `set`, `times`, `trap`, `ulimit`, `unalias`. So are `local`, `declare`, `shopt` and others of bash.
+- Refused as well is bash syntax that means something else to sh: `{a,b}`, `$'...'`, `&>` and `<(...)`.
+- `.` and `eval` take no redirections, except as part of a pipeline.
+- No `CDPATH`, and `kill` takes process IDs but not `%1`.
 - Background jobs are not sent SIGHUP when the terminal closes, so they keep running.
 - Children always start with SIGPIPE at its default, even if whoever started pitot had it ignored. Rust changes the setting before `main` runs, so the original is not known.
 - Finished background jobs are collected at the next prompt. `flight` then shows their wall time as an upper bound (`<3.10s`).

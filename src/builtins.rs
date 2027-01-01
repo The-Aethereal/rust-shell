@@ -14,11 +14,14 @@ use std::os::unix::fs::FileExt;
 
 type Builtin = fn(&mut Shell, &[Bytes], &Fds) -> i32;
 
-const BUILTINS: [(&str, Builtin); 16] = [
+const BUILTINS: [(&str, Builtin); 22] = [
+    (".", source),
     (":", |_, _, _| 0),
     ("bg", bg),
     ("cd", cd),
+    ("command", command),
     ("echo", echo),
+    ("eval", eval),
     ("exit", exit),
     ("export", export),
     ("fg", fg),
@@ -28,10 +31,56 @@ const BUILTINS: [(&str, Builtin); 16] = [
     ("peek", peek),
     ("pwd", pwd),
     ("resume", resume),
+    ("shift", shift),
+    ("source", source),
     ("type", type_),
+    ("umask", umask),
     ("unset", unset),
     ("wait", wait),
 ];
+
+/// Builtins of POSIX sh, and then of bash, that this shell does not have. They
+/// change the shell itself, so no program can stand in for them, and going on
+/// without them would run a script that is only half understood: after `set -e`
+/// it would not stop at errors. macOS even has programs of some of these names,
+/// which do nothing and succeed.
+const MISSING: [&str; 27] = [
+    "alias",
+    "break",
+    "continue",
+    "exec",
+    "fc",
+    "getopts",
+    "hash",
+    "read",
+    "readonly",
+    "return",
+    "set",
+    "times",
+    "trap",
+    "ulimit",
+    "unalias", // POSIX
+    "builtin",
+    "declare",
+    "dirs",
+    "disown",
+    "let",
+    "local",
+    "mapfile",
+    "popd",
+    "pushd",
+    "readarray",
+    "shopt",
+    "typeset", // bash
+];
+
+pub fn is_missing(name: &[u8]) -> bool {
+    MISSING.iter().any(|m| m.as_bytes() == name)
+}
+
+pub fn refusal(name: &[u8]) -> String {
+    format!("the builtin `{}` is not supported", text(name))
+}
 
 pub fn names() -> impl Iterator<Item = &'static str> {
     BUILTINS.iter().map(|(name, _)| *name)
@@ -44,7 +93,10 @@ pub fn find(name: &[u8]) -> Option<Builtin> {
 
 /// POSIX "special" builtins, whose preceding assignments persist.
 pub fn is_special(name: &[u8]) -> bool {
-    matches!(name, b":" | b"exit" | b"export" | b"unset")
+    matches!(
+        name,
+        b"." | b":" | b"eval" | b"exit" | b"export" | b"shift" | b"source" | b"unset"
+    )
 }
 
 pub fn run(sh: &mut Shell, argv: &[Bytes], io: &Fds) -> i32 {
@@ -96,7 +148,10 @@ fn exit(sh: &mut Shell, args: &[Bytes], io: &Fds) -> i32 {
                 2
             }
         },
-        _ => return fail(io, "exit: too many arguments"),
+        _ => {
+            sh.give_up(); // the one thing that is clear is that it should end
+            return usage(io, "exit [N]");
+        }
     };
     if !sh.may_exit() {
         return 1;
@@ -118,6 +173,108 @@ fn type_(sh: &mut Shell, args: &[Bytes], io: &Fds) -> i32 {
         }
     }
     status
+}
+
+/// `command NAME ...` never gets here: without functions to skip it means the
+/// same as `NAME ...`, and is replaced by that when the words are expanded.
+fn command(sh: &mut Shell, args: &[Bytes], io: &Fds) -> i32 {
+    match args {
+        [] => 0,
+        [flag, name] if flag == b"-v" => {
+            if find(name).is_some() {
+                print(io, "command", [name.as_slice(), b"\n"].concat())
+            } else if let Ok(path) = find_command(&sh.env, name) {
+                print(io, "command", [path.as_slice(), b"\n"].concat())
+            } else {
+                127
+            }
+        }
+        [flag, names @ ..] if flag == b"-V" => type_(sh, names, io),
+        _ => usage(io, "command [-v | -V] NAME"),
+    }
+}
+
+/// `. FILE` runs the commands in a file as if they had been typed here.
+fn source(sh: &mut Shell, args: &[Bytes], io: &Fds) -> i32 {
+    let [name] = args else {
+        return usage(io, ". FILE");
+    };
+    let mut path = name.clone();
+    if !name.contains(&b'/') {
+        // Unlike a command, the file need not be executable. As in bash, the
+        // current directory comes last.
+        let dirs = sh.env.get(b"PATH").unwrap_or_default();
+        let mut paths = dirs.split(|&c| c == b':').map(|d| [d, b"/", name].concat());
+        let is_file = |p: &Bytes| std::path::Path::new(OsStr::from_bytes(p)).is_file();
+        path = paths.find(is_file).unwrap_or(path);
+    }
+    match std::fs::read(OsStr::from_bytes(&path)) {
+        Ok(text) => run_text(sh, ".", text, io),
+        Err(e) => {
+            let reason = Errno::from_raw(e.raw_os_error().unwrap_or(0));
+            io.error(&format!("{}: {}", text(name), sys::reason(reason)));
+            sh.give_up();
+            2
+        }
+    }
+}
+
+fn eval(sh: &mut Shell, args: &[Bytes], io: &Fds) -> i32 {
+    run_text(sh, "eval", args.join(&b' '), io)
+}
+
+fn run_text(sh: &mut Shell, name: &str, text: Bytes, io: &Fds) -> i32 {
+    if !io.is_empty() {
+        // The shell's own descriptors never change, so there is no way to
+        // redirect the commands in the text.
+        io.error(&format!("{name}: cannot be redirected here"));
+        sh.give_up();
+        return 2;
+    }
+    sh.run_text(text)
+}
+
+fn shift(sh: &mut Shell, args: &[Bytes], io: &Fds) -> i32 {
+    let count = match args {
+        [] => Some(1),
+        [n] => text(n).parse::<usize>().ok(),
+        _ => None,
+    };
+    match count {
+        Some(n) if n < sh.env.args.len() => {
+            sh.env.args.drain(1..=n);
+            0
+        }
+        Some(_) => {
+            io.error("shift: there are not that many arguments");
+            sh.give_up();
+            2
+        }
+        None => usage(io, "shift [N]"),
+    }
+}
+
+fn umask(sh: &mut Shell, args: &[Bytes], io: &Fds) -> i32 {
+    use nix::sys::stat::{Mode, umask};
+    match args {
+        [] => {
+            let mask = umask(Mode::empty()); // the only way to ask is to set it
+            umask(mask);
+            print(io, "umask", format!("{:04o}\n", mask.bits()))
+        }
+        [mask] => {
+            // `Mode`'s type differs between Linux and macOS.
+            let bits = libc::mode_t::from_str_radix(&text(mask), 8).ok();
+            if let Some(mode) = bits.filter(|b| *b <= 0o777).and_then(Mode::from_bits) {
+                umask(mode);
+                return 0;
+            }
+            io.error(&format!("umask: {}: not an octal mask", text(mask)));
+            sh.give_up(); // or files would be created with the wrong mode
+            2
+        }
+        _ => usage(io, "umask [MASK]"),
+    }
 }
 
 /// Splits off a leading `-P` (physical path) or `-L` (logical, the default).
@@ -537,6 +694,7 @@ mod tests {
     #[test]
     fn builtins_are_sorted_and_found() {
         assert!(names().is_sorted());
+        assert!(!names().any(|n| is_missing(n.as_bytes())));
         assert!(find(b"cd").is_some());
         assert!(find(b"ls").is_none());
     }

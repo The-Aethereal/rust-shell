@@ -115,11 +115,28 @@ fn read_byte(byte: &mut [u8; 1]) -> bool {
 }
 
 impl Shell {
-    fn run_input(&mut self, input: &mut Input) {
-        let interactive = self.interactive;
+    /// Runs the text of a file or a string inside the current command.
+    pub fn run_text(&mut self, text: Bytes) -> i32 {
+        const MAX_NESTING: usize = 200; // far from the end of the stack
+        if self.nesting == MAX_NESTING {
+            warn("too many `.` or `eval` inside each other");
+            self.give_up();
+            return 2;
+        }
+        self.nesting += 1;
+        let ran = self.run_input(&mut Input::Text(text, 0));
+        self.nesting -= 1;
+        if ran { self.env.status } else { 0 }
+    }
+
+    /// Returns whether there was anything to run.
+    fn run_input(&mut self, input: &mut Input) -> bool {
+        let prompts = matches!(input, Input::Terminal(_));
+        let nested = self.nesting > 0;
+        let mut ran = false;
         let mut source = Bytes::new();
         while self.exit.is_none() {
-            if source.is_empty() {
+            if source.is_empty() && !nested {
                 self.report_jobs();
             }
             let Some(line) = input.next_line(self, &source) else {
@@ -135,16 +152,14 @@ impl Shell {
                     }
                     match parsed {
                         Ok(items) => self.run(&items),
-                        Err(e) => {
-                            warn(&e.to_string());
-                            self.env.status = 2;
-                        }
+                        Err(e) => self.refuse(&e),
                     }
+                    ran = true;
                     source.clear();
-                } else if self.may_exit() {
+                } else if !prompts || self.may_exit() {
                     break;
                 }
-                if interactive {
+                if prompts {
                     continue;
                 }
                 break;
@@ -158,24 +173,37 @@ impl Shell {
             match parser::parse(&source) {
                 Err(SyntaxError::Incomplete(_)) => continue,
                 Err(e) => {
-                    warn(&e.to_string());
-                    self.env.status = 2;
-                    if !interactive {
+                    self.refuse(&e);
+                    ran = true;
+                    if !prompts {
                         break;
                     }
                 }
                 Ok(items) => {
-                    self.private = source.starts_with(b" ");
-                    sys::set_interrupted(false);
+                    ran |= !items.is_empty();
+                    if !nested {
+                        self.private = source.starts_with(b" ");
+                        sys::set_interrupted(false);
+                    }
                     let warned = self.exit_warned;
                     self.run(&items);
                     if warned {
                         self.exit_warned = false;
                     }
+                    if nested && self.must_stop() {
+                        break; // Ctrl-C ends the text and the line it is part of
+                    }
                 }
             }
             source.clear();
         }
+        ran
+    }
+
+    fn refuse(&mut self, error: &SyntaxError) {
+        warn(&error.to_string());
+        self.env.status = 2;
+        self.give_up();
     }
 
     fn release_terminal(&self) {

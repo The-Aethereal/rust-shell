@@ -462,6 +462,11 @@ fn unsupported_syntax_is_refused() {
         ("f() { ls; }", "functions"),
         ("echo ${x:-a}", "`${x:-a}`"),
         ("cat <>f", "`<>`"),
+        ("cat <(ls)", "process substitution"),
+        ("ls &>f", "`&>`"),
+        ("mkdir a{b,c}", "brace expansion"),
+        ("echo $'a'", "`$'...'`"),
+        ("echo $-", "`$-`"),
     ] {
         let out = c(&format!("echo a; {script}"));
         assert_eq!((out.stdout.as_str(), out.status), ("", 2), "{script}");
@@ -471,6 +476,65 @@ fn unsupported_syntax_is_refused() {
             "{script}: {error}"
         );
     }
+}
+
+/// Without these a script would go on and do something else than it says.
+#[test]
+fn a_missing_builtin_stops_a_script() {
+    for name in [
+        "alias", "break", "continue", "exec", "fc", "getopts", "hash", "read", "readonly",
+        "return", "set", "times", "trap", "ulimit", "unalias", "local", "declare", "shopt",
+    ] {
+        let message = format!("the builtin `{name}` is not supported\n");
+        // By name nothing on the line runs, as for syntax. A name that comes from
+        // a variable is only known when its turn comes.
+        for (script, stdout) in [
+            (format!("echo a\necho b; {name} x; echo c\necho d"), "a\n"),
+            (format!("echo a\n''{name} | cat\necho d"), "a\n"),
+            (format!("x={name}; echo b; $x y; echo c\necho d"), "b\n"),
+            (format!("x={name}; echo b; echo c | $x y\necho d"), "b\n"),
+            (format!("x={name}; echo b; $x &\necho d"), "b\n"),
+            (format!("echo b; command {name}; echo c"), "b\n"),
+        ] {
+            let out = c(&script);
+            assert_eq!((out.stdout.as_str(), out.status), (stdout, 2), "{script}");
+            assert!(out.stderr.ends_with(&message), "{script}: {}", out.stderr);
+        }
+        // macOS has programs of some of these names, which do nothing.
+        assert_eq!(c(&format!("command -v {name}")).stdout, "", "{name}");
+    }
+    check(&[(
+        "echo set read; ./set 2>/dev/null || echo b",
+        "set read\nb\n",
+    )]);
+}
+
+#[test]
+fn what_cannot_be_redirected_or_understood_is_refused() {
+    let dir = Dir::new();
+    dir.write("s", "echo in\n");
+    dir.write("self", ". ./self\n");
+    for (script, message) in [
+        (". ./s >f; echo no", ".: cannot be redirected here"),
+        (
+            "eval 'echo a' >f; echo no",
+            "eval: cannot be redirected here",
+        ),
+        ("umask go=; echo no", "umask: go=: not an octal mask"),
+        ("umask 1777; echo no", "umask: 1777: not an octal mask"),
+        (". ./self; echo no", "too many `.`"),
+        (". ./nosuch; echo no", "./nosuch: No such file or directory"),
+    ] {
+        let out = dir.run(&["-c", script]);
+        assert_eq!((out.stdout.as_str(), out.status), ("", 2), "{script}");
+        assert!(out.stderr.contains(message), "{script}: {}", out.stderr);
+    }
+    // In a pipeline the redirection applies to the stage's own process.
+    assert_eq!(
+        dir.run(&["-c", ". ./s 2>&1 | cat; source s"]).stdout,
+        "in\nin\n"
+    );
+    assert_eq!(dir.run(&["-c", "shift; echo no"]).stdout, "");
 }
 
 #[test]

@@ -44,8 +44,9 @@ pub struct Token {
 }
 
 // Longest first, so that `&&` is not read as two `&`.
-const OPERATORS: [&str; 17] = [
-    "<<", "<>", "&&", "||", ">>", ">&", "<&", ">|", ";;", "|", "&", ";", "<", ">", "\n", "(", ")",
+const OPERATORS: [&str; 20] = [
+    "<<", "<>", "<(", ">(", "&>", "&&", "||", ">>", ">&", "<&", ">|", ";;", "|", "&", ";", "<",
+    ">", "\n", "(", ")",
 ];
 
 pub fn lex(src: &[u8]) -> Result<Vec<Token>, SyntaxError> {
@@ -71,6 +72,9 @@ pub fn lex(src: &[u8]) -> Result<Vec<Token>, SyntaxError> {
             match op {
                 "<<" => return invalid("here-documents (`<<`) are not supported"),
                 "<>" => return invalid("`<>` is not supported"),
+                "<(" | ">(" => return invalid("process substitution is not supported"),
+                // To sh this is `&` and then `>`, which is never what is meant.
+                "&>" => return invalid("`&>` is not supported (use `>file 2>&1`)"),
                 op => Tok::Op(op),
             }
         } else if let Some(n) = lx.io_number(c) {
@@ -188,6 +192,9 @@ impl Lexer<'_> {
                 }
             }
         }
+        if has_braces(&w.0) {
+            return invalid("brace expansion is not supported (quote the `{`)");
+        }
         Ok(Word(w.0))
     }
 
@@ -229,6 +236,9 @@ impl Lexer<'_> {
         self.pos += 1;
         let param = match self.peek() {
             Some(b'(') => return invalid("command substitution and arithmetic are not supported"),
+            Some(b'[') => return invalid("arithmetic (`$[`) is not supported"),
+            Some(b'-') => return invalid("`$-` is not supported"),
+            Some(b'\'' | b'"') if !quoted => return invalid("`$'...'` is not supported"),
             Some(b'{') => {
                 self.pos += 1;
                 let body = self.eat_while(|c| c != b'}');
@@ -265,6 +275,37 @@ impl Lexer<'_> {
         w.0.push(Part::Param { param, quoted });
         Ok(())
     }
+}
+
+/// Whether bash would expand braces in this word, as in `a{b,c}` or `{1..3}`.
+/// sh takes them as they are, but someone who types them expects more. `{}` and
+/// `HEAD@{1}` mean the same everywhere.
+fn has_braces(parts: &[Part]) -> bool {
+    let mut open = false;
+    let mut list = false;
+    let mut last = 0;
+    for part in parts {
+        let Part::Lit {
+            text,
+            quoted: false,
+        } = part
+        else {
+            last = 0;
+            continue;
+        };
+        for &c in text {
+            match c {
+                b'{' => (open, list) = (true, false),
+                b',' => list |= open,
+                b'.' => list |= open && last == b'.',
+                b'}' if list => return true,
+                b'}' => open = false,
+                _ => {}
+            }
+            last = c;
+        }
+    }
+    false
 }
 
 fn special_param(c: u8) -> Option<Param> {
@@ -424,11 +465,24 @@ mod tests {
         for src in ["a\\\\\n", "a # b \\\n", "'a\\'\n", "# \\\\\\\n"] {
             assert!(lex(src.as_bytes()).is_ok(), "{src}");
         }
-        for src in ["a << b", "$(ls)", "`ls`", "${a:-b}", "a\0b"] {
+        for src in [
+            "a << b", "$(ls)", "`ls`", "${a:-b}", "a\0b", "$-", "$[1]", "$'a'", "a$\"b\"", "a &>b",
+            "a <(b)", "{a,b}", "a{,b}c", "{1..3}", "{$x,'b'}", "{a}{b,c}",
+        ] {
             assert!(
                 matches!(lex(src.as_bytes()), Err(SyntaxError::Invalid(_))),
                 "{src}"
             );
+        }
+    }
+
+    #[test]
+    fn braces_that_expand_to_nothing_else_are_plain_text() {
+        for src in [
+            "{}", "HEAD@{1}", "{a}", "'{a,b}'", "\\{a,b}", "{a','b}", "a,b", "}a,b{", "{1.3}",
+            "\"$'\"",
+        ] {
+            assert_eq!(toks(src).len(), 1, "{src}");
         }
     }
 
