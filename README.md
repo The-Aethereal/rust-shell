@@ -92,7 +92,7 @@ cargo install --locked --git https://github.com/The-Aethereal/rust-shell
 pitot
 ```
 
-Do not use `cargo install pitot`: on crates.io that name belongs to an unrelated program. To remove pitot, run `cargo uninstall pitot` and delete `~/.pitot_history`.
+Do not use `cargo install pitot`: on crates.io that name belongs to an unrelated program. To remove pitot, run `cargo uninstall pitot` and delete `~/.local/state/pitot`.
 
 To repeat the demo at the top, which uses the script [`demo/fetch-logs`](demo/fetch-logs), run pitot from a copy of the repository:
 
@@ -436,7 +436,7 @@ What the recorder is for: changing the last stages of a pipeline whose first sta
 | Variable | Meaning |
 |---|---|
 | `PITOT_FLIGHT` | `on`, `off`, or a size that also turns the recorder on |
-| `PITOT_HISTORY` | The history file. The default is `~/.pitot_history` |
+| `PITOT_HISTORY` | The history file. The default is `~/.local/state/pitot/history`, or `pitot/history` in `$XDG_STATE_HOME`. An existing `~/.pitot_history` is still used |
 
 ## Known limits
 

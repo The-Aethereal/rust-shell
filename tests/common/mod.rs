@@ -125,6 +125,13 @@ impl Pty {
     }
 
     pub fn start_in(home: tempfile::TempDir, env: &[(&str, &str)]) -> Pty {
+        let mut pty = Pty::start_with(home, env);
+        pty.expect("$ ");
+        pty
+    }
+
+    /// Does not wait for the prompt.
+    pub fn start_with(home: tempfile::TempDir, env: &[(&str, &str)]) -> Pty {
         let size = Winsize {
             ws_row: 50,
             ws_col: 500, // wide enough that the line editor never wraps a line
@@ -149,6 +156,7 @@ impl Pty {
             .env("LC_ALL", "C")
             .env_remove("PITOT_FLIGHT")
             .env_remove("PITOT_HISTORY")
+            .env_remove("XDG_STATE_HOME")
             .envs(env.iter().copied())
             .stdin(slave.try_clone().unwrap())
             .stdout(slave.try_clone().unwrap())
@@ -171,16 +179,14 @@ impl Pty {
         drop(cmd); // closes this process's copies of the terminal
         let master = File::from(pty.master);
         let output = drain(master.try_clone().unwrap());
-        let mut pty = Pty {
+        Pty {
             child,
             home,
             master,
             output,
             pending: String::new(),
             log: String::new(),
-        };
-        pty.expect("$ ");
-        pty
+        }
     }
 
     pub fn send(&mut self, bytes: &str) {

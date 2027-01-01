@@ -28,10 +28,11 @@ use nix::sys::stat::fstat;
 use nix::unistd::{Whence, lseek};
 use parser::Source;
 use std::ffi::OsStr;
+use std::fs::DirBuilder;
 use std::io::{IsTerminal, Write};
 use std::os::fd::AsFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::PathBuf;
 
 pub const HELP: &str = "\
@@ -355,6 +356,31 @@ fn run(mut args: Vec<Bytes>) -> i32 {
     sh.exit.unwrap_or(sh.env.status)
 }
 
+/// `$PITOT_HISTORY`, or a file in the directory that the XDG specification sets
+/// aside for this, which keeps the home directory tidy.
+fn history_file(env: &Env) -> Option<PathBuf> {
+    let path = |name: &str| {
+        let value = env.get(name.as_bytes()).filter(|v| !v.is_empty());
+        value.map(|v| PathBuf::from(OsStr::from_bytes(v)))
+    };
+    if let Some(file) = path("PITOT_HISTORY") {
+        return Some(file);
+    }
+    let home = path("HOME");
+    // Where the first version had it.
+    let old = home.as_ref().map(|h| h.join(".pitot_history"));
+    if let Some(old) = old.filter(|f| f.exists()) {
+        return Some(old);
+    }
+    let state = path("XDG_STATE_HOME").filter(|p| p.is_absolute());
+    let dir = state
+        .or_else(|| Some(home?.join(".local/state")))?
+        .join("pitot");
+    // Only for the owner, like the file itself. If this fails, so does saving.
+    let _ = DirBuilder::new().recursive(true).mode(0o700).create(&dir);
+    Some(dir.join("history"))
+}
+
 fn start_interactive(sh: &mut Shell) -> Result<LineEditor, Box<dyn std::error::Error>> {
     sh.interactive = true;
     sys::install_shell_signals();
@@ -362,12 +388,7 @@ fn start_interactive(sh: &mut Shell) -> Result<LineEditor, Box<dyn std::error::E
         Ok(term) => sh.term = Some(term),
         Err(e) => warn(&format!("no job control: {}", sys::reason(e))),
     }
-    let file = match (sh.env.get(b"PITOT_HISTORY"), sh.env.get(b"HOME")) {
-        (Some(file), _) => Some(PathBuf::from(OsStr::from_bytes(file))),
-        (None, Some(home)) => Some(PathBuf::from(OsStr::from_bytes(home)).join(".pitot_history")),
-        _ => None,
-    };
-    let editor = LineEditor::new(file)?;
+    let editor = LineEditor::new(history_file(&sh.env))?;
     sh.history = editor.past_lines();
     Ok(editor)
 }

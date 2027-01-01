@@ -598,7 +598,7 @@ fn history_is_kept_between_shells() {
     p.send(CTRL_D);
     p.wait_exit();
 
-    let file = p.home.path().join(".pitot_history");
+    let file = p.home.path().join(".local/state/pitot/history");
     let mode = std::fs::metadata(&file).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600);
     let saved = std::fs::read_to_string(&file).unwrap();
@@ -618,6 +618,54 @@ fn history_is_kept_between_shells() {
 }
 
 #[test]
+fn where_the_history_is() {
+    let history = |home: &std::path::Path, name: &str| {
+        let text = std::fs::read_to_string(home.join(name));
+        text.unwrap_or_default().contains(": marker")
+    };
+    let run = |env: &[(&str, &str)], old_file: bool| {
+        let home = tempfile::tempdir().unwrap();
+        if old_file {
+            std::fs::write(home.path().join(".pitot_history"), "#V2\n").unwrap();
+        }
+        let xdg = home.path().join("xdg").display().to_string();
+        let env: Vec<_> = env
+            .iter()
+            .map(|(k, v)| (*k, v.replace("XDG", &xdg)))
+            .collect();
+        let env: Vec<_> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let mut p = Pty::start_in(home, &env);
+        p.run(": marker");
+        std::mem::replace(&mut p.home, tempfile::tempdir().unwrap())
+    };
+    let default = run(&[("XDG_STATE_HOME", "")], false);
+    assert!(history(default.path(), ".local/state/pitot/history"));
+    assert!(!default.path().join(".pitot_history").exists());
+    let xdg = run(&[("XDG_STATE_HOME", "XDG")], false);
+    assert!(history(xdg.path(), "xdg/pitot/history"));
+    let mode = std::fs::metadata(xdg.path().join("xdg/pitot"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o700);
+    let old = run(&[("XDG_STATE_HOME", "XDG")], true);
+    assert!(history(old.path(), ".pitot_history"));
+}
+
+/// It used to stop saving without a word.
+#[test]
+fn an_unreadable_history_file_is_reported_and_kept() {
+    let home = tempfile::tempdir().unwrap();
+    let file = home.path().join("history");
+    let bytes = b"#V2\necho caf\xe9\n";
+    std::fs::write(&file, bytes).unwrap();
+    let mut p = Pty::start_with(home, &[("PITOT_HISTORY", file.to_str().unwrap())]);
+    assert!(p.expect("$ ").contains("the history is not saved: "));
+    p.run(":");
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
+}
+
+#[test]
 fn no_line_of_a_private_command_is_saved() {
     let mut p = Pty::start();
     p.line(" echo 'a");
@@ -625,7 +673,7 @@ fn no_line_of_a_private_command_is_saved() {
     p.line("secret'");
     p.expect("$ ");
     assert!(!p.run(" history").contains("secret"));
-    let saved = std::fs::read_to_string(p.home.path().join(".pitot_history"));
+    let saved = std::fs::read_to_string(p.home.path().join(".local/state/pitot/history"));
     assert!(!saved.unwrap_or_default().contains("secret"));
 }
 
