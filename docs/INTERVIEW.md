@@ -4,13 +4,15 @@ This guide is for explaining the code in an interview. Each section covers one h
 
 ## 1. From text to processes
 
-`Shell::run_input` in [`main.rs`](../src/main.rs) reads a line, adds it to what it has so far, and calls `parser::parse`. There are three outcomes:
+`Shell::run_input` in [`main.rs`](../src/main.rs) reads a line and gives it to a `parser::Source`, which holds the lines of the current command. There are three outcomes:
 
 - **A syntax tree:** run it.
 - **`SyntaxError::Invalid`:** more input cannot help (`ls | | wc`). Report it.
 - **`SyntaxError::Incomplete`:** more input could help (an open quote, or a line ending in `|`). Read another line. At end of input this becomes an error.
 
 That one distinction gives the `> ` prompt, multi-line scripts and good error messages without separate code for each.
+
+A command can have thousands of lines, so a new line must not cost more because of the ones before it. The lexer keeps its state between lines, down to the open quote, and the parser checks only what follows the last `|`, `&&` or `||` until the command is complete. The first version parsed everything again for each line, and 4,000 lines took over three seconds.
 
 The **lexer** resolves quotes and escapes but keeps a `quoted` flag on each part of a word, because quoting matters again later. In `"$x"*` only the star may match file names. The **parser** is recursive descent, with one function per grammar rule. **Expansion** runs just before a command does, because `x=1; echo $x` has to see the new value.
 
@@ -115,7 +117,7 @@ Two corrections are made. The relay cannot see processes exit, so the shell adju
 Processes, signals and terminals are what the project is about. Line editing is a large, separate problem (key bindings, Unicode widths, redrawing) that says little about systems programming.
 
 **How do you know that it behaves like sh?**
-`compare_sh.rs` runs 334 scripts through pitot and dash and compares output, status and the files left behind. A second list holds the deliberate differences and checks that they still differ. The suite runs again with the recorder on, to show that recording does not change results.
+`compare_sh.rs` runs 381 scripts through pitot and dash and compares output, status and the files left behind. A second list holds the deliberate differences and checks that they still differ. The suite runs again with the recorder on, to show that recording does not change results. Before the first release, tens of thousands of random scripts were compared as well, with bash as the tie-breaker. That found what nobody had thought of writing down, such as three backslashes at the end of a line.
 
 **What does the recorder cost?**
 See the benchmarks in the README. Starting processes and typical text processing hardly change. The worst case is raw throughput: pipelines that do nothing but move data at gigabytes per second, above all with many stages, because one relay copies for every link.
@@ -154,7 +156,7 @@ That EINTR failure. The first idea was that pitot restored signal defaults witho
 Some can be made visible. Most interactive tests ask `ps` for the terminal's foreground group before pressing a key, and `many_short_commands_get_the_right_status` runs many jobs that end at once. Others cannot be hit on demand, such as a Ctrl-C in the moment between `fork` and `exec`, or a process ID that is reused. For those the argument has to come from the design: signals stay blocked across the fork, and a finished process is never matched again. These have no automated test.
 
 **What would you do next?**
-Subshells and `$(...)`, since `fork` and the syntax tree already support the idea. For the recorder, more than one remembered pipeline, with a single memory budget for all of them.
+Subshells and `$(...)`, since `fork` and the syntax tree already support the idea. For the recorder, more than one remembered pipeline, with a single memory budget for all of them. [ROADMAP.md](ROADMAP.md) has the full list.
 
 **What is wrong with it?**
 The README lists the known limits. The most important ones are that the shell language is a subset of POSIX, that the memory limit is per link and not in total, and that the bottleneck is sampled and not exact.
