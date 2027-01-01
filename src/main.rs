@@ -31,12 +31,15 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 
-const HELP: &str = "\
+pub const HELP: &str = "\
 pitot: a Unix shell with a flight recorder for pipelines
 
-usage: pitot                      interactive, or read commands from stdin
+usage: pitot [-s [ARG]...]        interactive, or read commands from stdin
        pitot FILE [ARG]...        run a script
        pitot -c COMMANDS [NAME [ARG]...]
+
+-l, --login and -i are accepted, because terminals and editors use them, and
+change nothing: there is no startup file.
 
 After a pipeline (recorded by default in an interactive shell):
   flight                          show what each stage did
@@ -244,35 +247,45 @@ fn main() {
 }
 
 fn run(mut args: Vec<Bytes>) -> i32 {
-    let mut input = Input::Stdin;
-    match args.get(1).map(Vec::as_slice) {
-        Some(b"--help") => {
-            let _ = std::io::stdout().write_all(HELP.as_bytes());
-            return 0;
-        }
-        Some(b"--version") => {
-            let _ = writeln!(std::io::stdout(), "pitot {}", env!("CARGO_PKG_VERSION"));
-            return 0;
-        }
-        Some(b"-c") => {
-            if args.len() < 3 {
-                warn("-c needs an argument");
+    let (mut from_argument, mut from_stdin) = (false, false);
+    while args.get(1).is_some_and(|a| a.starts_with(b"-")) {
+        let option = args.remove(1);
+        match option.as_slice() {
+            b"--help" => {
+                let _ = std::io::stdout().write_all(HELP.as_bytes());
+                return 0;
+            }
+            b"--version" => {
+                let _ = writeln!(std::io::stdout(), "pitot {}", env!("CARGO_PKG_VERSION"));
+                return 0;
+            }
+            b"--" | b"-" => break,
+            b"--login" => {}
+            // Several may be joined, as in `-lc`.
+            [_, letters @ ..] if letters.iter().all(|c| b"cils".contains(c)) => {
+                from_argument |= letters.contains(&b'c');
+                from_stdin |= letters.contains(&b's');
+            }
+            _ => {
+                let option = String::from_utf8_lossy(&option);
+                warn(&format!("{option}: unknown option"));
                 return 2;
             }
-            input = Input::Text(args.remove(2), 0);
-            args.remove(1);
+        }
+    }
+    let mut input = Input::Stdin;
+    match args.get(1) {
+        None if from_argument => {
+            warn("-c needs an argument");
+            return 2;
+        }
+        Some(_) if from_argument => {
+            input = Input::Text(args.remove(1), 0);
             if args.len() > 1 {
                 args.remove(0); // the next argument becomes $0
             }
         }
-        Some(flag) if flag.starts_with(b"-") => {
-            warn(&format!(
-                "{}: unknown option",
-                String::from_utf8_lossy(flag)
-            ));
-            return 2;
-        }
-        Some(script) => {
+        Some(script) if !from_stdin => {
             match std::fs::read(OsStr::from_bytes(script)) {
                 Ok(text) => input = Input::Text(text, 0),
                 Err(e) => {
@@ -282,7 +295,7 @@ fn run(mut args: Vec<Bytes>) -> i32 {
             }
             args.remove(0);
         }
-        None => {}
+        _ => {}
     }
 
     // An ignored SIGCHLD is inherited across exec, and makes the kernel discard
@@ -299,7 +312,9 @@ fn run(mut args: Vec<Bytes>) -> i32 {
     if let Some(dir) = sh.cwd() {
         sh.env.set(b"PWD", dir);
     }
-    let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    // In `pitot | tee log` only the output goes elsewhere.
+    let interactive = std::io::stdin().is_terminal()
+        && (std::io::stdout().is_terminal() || std::io::stderr().is_terminal());
     if interactive && matches!(input, Input::Stdin) {
         match start_interactive(&mut sh) {
             Ok(editor) => input = Input::Terminal(Box::new(editor)),

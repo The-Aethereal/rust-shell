@@ -925,6 +925,30 @@ fn a_pipeline_whose_relay_was_killed_fails() {
     );
 }
 
+/// Its output is just as incomplete, and nobody waits for its status.
+#[test]
+fn a_background_job_whose_relay_was_killed_is_reported() {
+    let mut p = Pty::start();
+    p.line("sleep 30 | cat > out &");
+    p.expect("$ ");
+    let relay = |p: &Pty| {
+        p.children()
+            .into_iter()
+            .find(|c| c.command.starts_with(shell().to_str().unwrap()))
+    };
+    eventually("the relay runs", || {
+        relay(&p).is_some_and(|r| r.pid == r.pgid)
+    });
+    let pid = relay(&p).unwrap().pid;
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+    p.line("kill %1");
+    let mut out = String::new();
+    eventually("the report", || {
+        out += &p.enter();
+        out.contains("the recorder was killed")
+    });
+}
+
 /// The kill is only known once the shell has collected the process, and the
 /// shell may not have had a reason to do that yet.
 #[test]

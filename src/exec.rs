@@ -601,7 +601,15 @@ impl Shell {
             let line = self.jobs.describe(job, false);
             let _ = Fds::default().write(2, line.as_bytes());
         }
-        self.jobs.forget_reported();
+        self.forget_reported();
+    }
+
+    /// Nobody will ask for the status of these jobs any more, so this is the
+    /// last chance to say that one of them lost data.
+    pub fn forget_reported(&mut self) {
+        for job in self.jobs.take_reported() {
+            self.final_status(&job, job.state());
+        }
     }
 }
 

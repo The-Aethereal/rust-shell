@@ -362,6 +362,15 @@ fn a_shell_inside_the_shell_has_its_own_jobs() {
     assert_eq!(p.run("jobs"), "<0>");
 }
 
+#[test]
+fn kill_ends_a_stopped_job() {
+    let mut p = Pty::start();
+    let job = p.start_job("sleep 30 | sleep 31", &["sleep 30", "sleep 31"]);
+    suspend(&mut p);
+    assert_eq!(p.run("kill %1"), "<0>");
+    eventually("the job to end", || job.iter().all(|r| !is_alive(r.pid)));
+}
+
 // Terminal settings
 
 /// Whether the terminal is as a command expects it: line by line, with echo.
@@ -464,6 +473,23 @@ fn a_program_that_leaves_the_terminal_nonblocking_does_not_end_the_shell() {
     p.expect("$ ");
     p.line("echo ali\"\"ve");
     p.expect("alive");
+}
+
+/// The prompt must not end up in the log, and must be there at all.
+#[test]
+fn an_interactive_shell_with_its_output_in_a_pipe() {
+    let mut p = Pty::start();
+    p.line(&format!("{} | cat > log", shell().display()));
+    p.expect("\r\n");
+    p.expect("$ ");
+    p.line("echo lo\"\"gged");
+    p.expect("$ ");
+    p.start_job("sleep 30", &["sleep 30"]);
+    interrupt(&mut p);
+    p.line("exit");
+    p.expect("$ ");
+    let log = std::fs::read_to_string(p.home.path().join("log")).unwrap();
+    assert_eq!(log, "logged\n");
 }
 
 // Leaving the shell
