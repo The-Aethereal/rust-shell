@@ -41,6 +41,18 @@ $ resume 1 | grep "status=500" | awk '{ print $3 }' | sort | uniq -c | sort -rn
 
 The commands are ordinary programs and need no wrapper or preparation. Tools such as [pipespy](https://github.com/junyu-w/pipespy) and [tapper](https://github.com/JoaquinCampo/tapper) offer similar views for a pipeline that you hand them as a string. A shell already owns the processes and the pipes, so here it works afterwards, on whatever you just ran.
 
+## What it is for, and what it is not
+
+Use pitot **next to your usual shell**: start it when you build or debug a pipeline, and leave it with `exit` or Ctrl-D. It is young, and it is **not a replacement for bash or zsh, and not a login shell**.
+
+It has pipelines, redirections, variables, globbing, job control, history and completion. It does not have:
+
+- `if`, loops, functions, `$(...)`, arithmetic or here-documents
+- aliases, a startup file or a custom prompt
+- `set`, `read`, `trap`, `exec` and some other builtins
+
+pitot says so when you use one of these, and does not run the line. Scripts for bash or sh are best left to bash and sh: `sh script.sh` works in pitot like any other command. The full list is under [known limits](#known-limits).
+
 ## At a glance
 
 | | | Where to check |
@@ -57,8 +69,9 @@ It is about 3,700 lines of Rust without comments and tests. The only sizeable de
 
 ## Contents
 
+- [What it is for, and what it is not](#what-it-is-for-and-what-it-is-not)
+- [Install](#install)
 - [A tour](#a-tour)
-- [Build and run](#build-and-run)
 - [How it works](#how-it-works)
 - [The flight recorder in depth](#the-flight-recorder-in-depth)
 - [Hard problems and how they are solved](#hard-problems-and-how-they-are-solved)
@@ -68,6 +81,26 @@ It is about 3,700 lines of Rust without comments and tests. The only sizeable de
 - [Reference](#reference)
 - [Known limits](#known-limits)
 - [Origin](#origin)
+- [License](#license)
+
+## Install
+
+On Linux, macOS or WSL, with [Rust](https://rustup.rs) 1.91 or newer:
+
+```bash
+cargo install --locked --git https://github.com/The-Aethereal/rust-shell
+pitot
+```
+
+Do not use `cargo install pitot`: on crates.io that name belongs to an unrelated program. To remove pitot, run `cargo uninstall pitot` and delete `~/.pitot_history`.
+
+To repeat the demo at the top, which uses the script [`demo/fetch-logs`](demo/fetch-logs), run pitot from a copy of the repository:
+
+```bash
+git clone https://github.com/The-Aethereal/rust-shell.git
+cd rust-shell
+cargo run --release
+```
 
 ## A tour
 
@@ -147,18 +180,6 @@ pitot: syntax error: the builtin `set` is not supported
 ```
 
 What the shell does not support, it refuses, whether it is syntax or a missing builtin, and a script ends there. It never runs a line that it only half understands.
-
-## Build and run
-
-Needs Rust 1.91 or newer, on Linux, macOS or WSL.
-
-```bash
-git clone https://github.com/The-Aethereal/rust-shell.git
-cd rust-shell
-cargo run --release
-```
-
-The demo at the top uses the script [`demo/fetch-logs`](demo/fetch-logs), so you can repeat it as shown.
 
 ## How it works
 
@@ -429,6 +450,7 @@ What the recorder is for: changing the last stages of a pipeline whose first sta
 - On macOS the system does not say how full a pipe is, so "busy" is less precise there for a slow stage that uses little CPU.
 
 **The shell**
+- There is no startup file and no way to change the prompt.
 - No `if`, loops, functions, subshells, here-documents, arithmetic, `$(...)` or `${name:-default}`. They are refused with an error and never misread.
 - These builtins of POSIX sh are missing and refused in the same way: `alias`, `break`, `continue`, `exec`, `fc`, `getopts`, `hash`, `read`, `readonly`, `return`, `set`, `times`, `trap`, `ulimit`, `unalias`. So are `local`, `declare`, `shopt` and others of bash.
 - Refused as well is bash syntax that means something else to sh: `{a,b}`, `$'...'`, `&>` and `<(...)`.
@@ -450,3 +472,7 @@ This started from the [CodeCrafters](https://codecrafters.io) "Build your own sh
 | End of input | Printed prompts forever | Ends the shell |
 | Job control, redirections, variables | None | Complete within the [limits](#known-limits) above |
 | Tests | None | 192, on Linux and macOS |
+
+## License
+
+[MIT](LICENSE)
