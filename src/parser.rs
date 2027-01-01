@@ -14,9 +14,9 @@ use std::borrow::Cow;
 
 /// Words that begin compound commands in POSIX sh. Rejecting them gives a
 /// better message than "if: command not found".
-const RESERVED: [&str; 16] = [
+const RESERVED: [&str; 18] = [
     "if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case", "esac", "{",
-    "}", "[[", "function",
+    "}", "[[", "function", "select", "coproc",
 ];
 
 /// The lines of a command, until it is complete. Adding a line takes time in
@@ -228,6 +228,7 @@ impl Parser<'_> {
                             return Err(SyntaxError::Invalid(builtins::refusal(&name)));
                         }
                     }
+                    check_braces(&w)?;
                     cmd.words.push(w);
                 }
                 Some(Tok::IoNumber(n)) => {
@@ -267,6 +268,7 @@ impl Parser<'_> {
             ));
         };
         self.pos += 1;
+        check_braces(&target)?;
         Ok(Redir {
             fd: fd.unwrap_or(default_fd),
             kind,
@@ -301,6 +303,68 @@ fn literal(w: &Word) -> Option<Cow<'_, [u8]>> {
     }
     let parts: Option<Vec<&[u8]>> = w.0.iter().map(text).collect();
     parts.map(|p| p.concat().into())
+}
+
+/// Refuses a word in which bash would expand braces, as in `a{b,c}` or `{1..3}`.
+/// sh takes them as they are, but someone who types them expects more. `{}` and
+/// `HEAD@{1}` mean the same everywhere.
+fn check_braces(w: &Word) -> Result<(), SyntaxError> {
+    /// What is known about a `{` that is still open.
+    #[derive(Default)]
+    struct Brace {
+        comma: bool,
+        inside: Vec<u8>,
+        /// How many parts before it were quoted or parameters.
+        special: usize,
+    }
+    let mut open: Vec<Brace> = Vec::new();
+    let mut special = 0;
+    for part in &w.0 {
+        let Part::Lit {
+            text,
+            quoted: false,
+        } = part
+        else {
+            special += 1;
+            continue;
+        };
+        for &c in text {
+            if c == b'}'
+                && let Some(b) = open.pop()
+                && (b.comma || (b.special == special && is_range(&b.inside)))
+            {
+                let msg = "brace expansion is not supported (quote the `{`)";
+                return Err(SyntaxError::Invalid(msg.into()));
+            }
+            if let Some(b) = open.last_mut() {
+                b.comma |= c == b',';
+                b.inside.push(c);
+            }
+            if c == b'{' {
+                open.push(Brace {
+                    special,
+                    ..Brace::default()
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `1..3`, `a..z` or `1..9..2`.
+fn is_range(text: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(text) else {
+        return false;
+    };
+    let number = |s: &str| s.parse::<i64>().is_ok();
+    let letter = |s: &str| s.len() == 1 && s.as_bytes()[0].is_ascii_alphabetic();
+    let parts: Vec<&str> = text.split("..").collect();
+    let ends = |a, b| (number(a) && number(b)) || (letter(a) && letter(b));
+    match parts.as_slice() {
+        [a, b] => ends(a, b),
+        [a, b, step] => ends(a, b) && number(step),
+        _ => false,
+    }
 }
 
 /// Splits `NAME=value`, where the name and `=` must be unquoted.
@@ -381,6 +445,31 @@ mod tests {
     }
 
     #[test]
+    fn braces_that_bash_would_not_expand_are_plain_text() {
+        for src in [
+            "a {}",
+            "a HEAD@{1}",
+            "a {b}",
+            "a '{b,c}'",
+            "a \\{b,c}",
+            "a {b','c}",
+            "a b,c",
+            "a }b,c{",
+            "a {1.3}",
+            "a {foo..bar}",
+            "a {1..'3'}",
+            "a {1..$x}",
+            "a {1..b}",
+            "a {b,c",
+            "a {{b}}",
+            "x={a,b}",
+            "x={1..3} a",
+        ] {
+            one(src);
+        }
+    }
+
+    #[test]
     fn errors() {
         for src in [
             "| ls",
@@ -399,6 +488,17 @@ mod tests {
             "set -e",
             "echo a; x=1 >f 'se't -e",
             "true || read x",
+            "a {b,c}",
+            "a b{,c}d",
+            "a {1..3}",
+            "a {a..z..2}",
+            "a {$x,'b'}",
+            "a {b}{c,d}",
+            "a {{b},c}",
+            "a {b,{c}}",
+            "a {b,c{d}e}",
+            "a >{b,c}",
+            "export x={a,b}",
         ] {
             assert!(
                 matches!(parse(src.as_bytes()), Err(SyntaxError::Invalid(_))),

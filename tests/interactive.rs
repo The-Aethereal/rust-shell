@@ -170,24 +170,50 @@ fn ctrl_c_ends_a_sourced_file_and_the_line() {
     assert_eq!(p.run("echo $?"), "130\n<0>");
 }
 
+/// Its lines must not run as commands of their own.
+#[test]
+fn an_expansion_of_several_lines_is_refused_as_a_whole() {
+    let mut p = Pty::start();
+    p.line("echo ${x:-");
+    p.expect("> ");
+    p.line("${HOME} echo n\"\"o");
+    p.expect("> ");
+    p.line("echo n\"\"o");
+    p.expect("> ");
+    p.line("}");
+    p.expect("only `${name}` is supported");
+    let out = p.expect("$ ");
+    assert!(!out.contains("no"), "{out}");
+}
+
 /// A script stops there, but at a prompt the user can go on.
 #[test]
 fn an_error_in_a_sourced_file_does_not_end_the_shell() {
     let mut p = Pty::start();
     let file = p.home.path().join("file");
     std::fs::write(file, "echo in\nset -e\necho n\"\"o\n").unwrap();
-    let refused = "pitot: syntax error: the builtin `set` is not supported\n<2>";
-    assert_eq!(p.run(". ./file"), format!("in\n{refused}"));
-    p.line("set -e; echo n\"\"o");
-    let out = p.expect("$ ");
-    assert!(
-        out.contains("is not supported") && !out.contains("no\r"),
-        "{out}"
-    );
-    assert_eq!(
-        p.run(". ./nosuch"),
-        "pitot: ./nosuch: No such file or directory\n<2>"
-    );
+    // The rest of the line may rely on what was refused, so it does not run.
+    for (line, message) in [
+        (". ./file", "in\r\npitot: syntax error: the builtin `set`"),
+        ("set -e", "the builtin `set` is not supported"),
+        ("x=set; $x -e", "the builtin `set` is not supported"),
+        (
+            "eval 'set -e' || true",
+            "the builtin `set` is not supported",
+        ),
+        (". ./nosuch", "./nosuch: No such file or directory"),
+        ("umask zz", "umask: zz: not an octal mask"),
+        ("! umask zz", "umask: zz: not an octal mask"),
+    ] {
+        p.line(&format!("{line}; echo n\"\"o"));
+        p.expect("\r\n"); // the end of the echoed line
+        let out = p.expect("$ ");
+        assert!(
+            out.contains(message) && !out.contains("no\r"),
+            "{line}: {out}"
+        );
+        assert_eq!(p.run("echo $?"), "2\n<0>", "{line}");
+    }
     assert_eq!(
         p.run("eval 'exit_status=3; sh -c \"exit $exit_status\"'"),
         "<3>"
@@ -363,6 +389,17 @@ fn a_shell_inside_the_shell_has_its_own_jobs() {
 }
 
 #[test]
+fn a_stopped_job_that_was_killed_does_not_hold_up_exit() {
+    let mut p = Pty::start();
+    let job = p.start_job("sleep 30", &["sleep 30"]);
+    suspend(&mut p);
+    kill(job[0].pid, libc::SIGKILL);
+    eventually("the job to end", || !is_alive(job[0].pid));
+    p.line("exit 7");
+    assert_eq!(p.wait_exit(), 7);
+}
+
+#[test]
 fn kill_ends_a_stopped_job() {
     let mut p = Pty::start();
     let job = p.start_job("sleep 30 | sleep 31", &["sleep 30", "sleep 31"]);
@@ -488,8 +525,16 @@ fn an_interactive_shell_with_its_output_in_a_pipe() {
     interrupt(&mut p);
     p.line("exit");
     p.expect("$ ");
-    let log = std::fs::read_to_string(p.home.path().join("log")).unwrap();
-    assert_eq!(log, "logged\n");
+    let log = |p: &Pty| std::fs::read_to_string(p.home.path().join("log")).unwrap();
+    assert_eq!(log(&p), "logged\n");
+    // On a terminal like this the line editor can only write to the output.
+    p.line(&format!("TERM=dumb {} | cat > log", shell().display()));
+    p.await_foreground(&["cat"]); // or the outer shell would get the next line
+    p.line("echo lo\"\"gged");
+    p.line("exit");
+    p.expect("exit\r\n");
+    p.expect("$ ");
+    assert_eq!(log(&p), "logged\n");
 }
 
 // Leaving the shell
@@ -652,6 +697,27 @@ fn where_the_history_is() {
     assert!(history(old.path(), ".pitot_history"));
 }
 
+#[test]
+fn an_empty_name_turns_the_history_file_off() {
+    let mut p = Pty::start_in(tempfile::tempdir().unwrap(), &[("PITOT_HISTORY", "")]);
+    p.run(": marker");
+    assert!(p.run("history").contains(": marker"));
+    assert_eq!(std::fs::read_dir(p.home.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn a_history_that_cannot_be_saved_is_reported() {
+    let home = tempfile::tempdir().unwrap();
+    let file = home.path().join("missing/history");
+    let mut p = Pty::start_with(home, &[("PITOT_HISTORY", file.to_str().unwrap())]);
+    let out = p.expect("$ ");
+    let message = "history: No such file or directory";
+    assert!(
+        out.contains("the history is not saved: ") && out.contains(message),
+        "{out}"
+    );
+}
+
 /// It used to stop saving without a word.
 #[test]
 fn an_unreadable_history_file_is_reported_and_kept() {
@@ -675,6 +741,32 @@ fn no_line_of_a_private_command_is_saved() {
     assert!(!p.run(" history").contains("secret"));
     let saved = std::fs::read_to_string(p.home.path().join(".local/state/pitot/history"));
     assert!(!saved.unwrap_or_default().contains("secret"));
+}
+
+/// Ctrl-D ends the command, which then runs like any other.
+#[test]
+fn a_command_ended_by_ctrl_d() {
+    let mut p = Pty::start();
+    p.run("echo first | cat");
+    p.line(" echo sec\"\"ret | cat \\");
+    p.expect("> ");
+    p.send(CTRL_D);
+    p.expect("secret");
+    p.expect("$ ");
+    let report = p.run("flight");
+    assert!(
+        report.contains("echo first") && !report.contains("sec"),
+        "{report}"
+    );
+
+    // An earlier Ctrl-C has nothing to do with it.
+    p.start_job("sleep 30", &["sleep 30"]);
+    interrupt(&mut p);
+    p.line("echo o\"\"ne; echo tw\"\"o \\");
+    p.expect("> ");
+    p.send(CTRL_D);
+    p.expect("one");
+    p.expect("two");
 }
 
 #[test]

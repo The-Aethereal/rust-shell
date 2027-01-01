@@ -15,7 +15,7 @@ mod redirect;
 mod relay;
 mod sys;
 
-use ast::Bytes;
+use ast::{Bytes, Item};
 use editor::{Line, LineEditor};
 use env::Env;
 use exec::{Shell, Terminal, warn};
@@ -158,12 +158,14 @@ impl Shell {
         let mut source = Source::default();
         while self.exit.is_none() {
             if source.text().is_empty() && !nested {
+                self.abandoned = false;
+                self.ending_by_failure = false;
                 self.report_jobs();
             }
             let Some(line) = input.next_line(self, source.text()) else {
                 if !source.text().is_empty() {
                     match source.finish() {
-                        Ok(items) => self.run(&items),
+                        Ok(items) => self.run_command(&items, source.text(), nested),
                         Err(e) => self.refuse(&e),
                     }
                     ran = true;
@@ -192,23 +194,27 @@ impl Shell {
                 }
                 Ok(items) => {
                     ran |= !items.is_empty();
-                    if !nested {
-                        self.private = source.text().starts_with(b" ");
-                        sys::set_interrupted(false);
-                    }
-                    let warned = self.exit_warned;
-                    self.run(&items);
-                    if warned {
-                        self.exit_warned = false;
-                    }
+                    self.run_command(&items, source.text(), nested);
                     if nested && self.must_stop() {
-                        break; // Ctrl-C ends the text and the line it is part of
+                        break; // the text, and then the line it is part of
                     }
                 }
             }
             source = Source::default();
         }
         ran
+    }
+
+    fn run_command(&mut self, items: &[Item], text: &[u8], nested: bool) {
+        if !nested {
+            self.private = text.starts_with(b" ");
+            sys::set_interrupted(false);
+        }
+        let warned = self.exit_warned;
+        self.run(items);
+        if warned {
+            self.exit_warned = false;
+        }
     }
 
     fn refuse(&mut self, error: &SyntaxError) {
@@ -225,6 +231,8 @@ impl Shell {
 
     /// Refuses the first attempt to leave stopped jobs behind.
     pub fn may_exit(&mut self) -> bool {
+        // A stopped job may have been killed since the last prompt.
+        while self.jobs.collect(false, self.term.is_some()) == Ok(true) {}
         let stopped = |j: &jobs::Job| matches!(j.state(), State::Stopped(_));
         if self.term.is_none() || self.exit_warned || !self.jobs.list.iter().any(stopped) {
             return true;
@@ -282,7 +290,8 @@ fn run(mut args: Vec<Bytes>) -> i32 {
         }
     }
     let stdin = std::io::stdin();
-    let is_file = fstat(stdin).is_ok_and(|s| s.st_mode & libc::S_IFMT == libc::S_IFREG);
+    let is_file = fstat(&stdin).is_ok_and(|s| s.st_mode & libc::S_IFMT == libc::S_IFREG)
+        && lseek(&stdin, 0, Whence::SeekCur).is_ok(); // some special files cannot
     let mut input = Input::Stdin { is_file };
     match args.get(1) {
         None if from_argument => {
@@ -313,7 +322,7 @@ fn run(mut args: Vec<Bytes>) -> i32 {
     sys::set_default(Signal::SIGCHLD);
     // Under `ulimit -f` this would kill the shell when it writes to a recording,
     // the history or a file of `echo`. The write now fails with EFBIG instead.
-    sys::ignore(Signal::SIGXFSZ);
+    sys::ignore_file_size_signal();
     let mut sh = Shell::new(Env::from_process(args));
     // POSIX: not taken from the environment. It must have a value, or restoring
     // it with `IFS=$old` would turn field splitting off.
@@ -325,9 +334,11 @@ fn run(mut args: Vec<Bytes>) -> i32 {
     if let Some(dir) = sh.cwd() {
         sh.env.set(b"PWD", dir);
     }
-    // In `pitot | tee log` only the output goes elsewhere.
+    // In `pitot | tee log` only the output goes elsewhere. The prompt can then go
+    // to the terminal, except on one that rustyline does not support.
+    let basic = matches!(sh.env.get(b"TERM"), Some(b"dumb" | b"cons25" | b"emacs"));
     let interactive = std::io::stdin().is_terminal()
-        && (std::io::stdout().is_terminal() || std::io::stderr().is_terminal());
+        && (std::io::stdout().is_terminal() || (std::io::stderr().is_terminal() && !basic));
     if interactive && matches!(input, Input::Stdin { .. }) {
         match start_interactive(&mut sh) {
             Ok(editor) => input = Input::Terminal(Box::new(editor)),
@@ -363,8 +374,8 @@ fn history_file(env: &Env) -> Option<PathBuf> {
         let value = env.get(name.as_bytes()).filter(|v| !v.is_empty());
         value.map(|v| PathBuf::from(OsStr::from_bytes(v)))
     };
-    if let Some(file) = path("PITOT_HISTORY") {
-        return Some(file);
+    if env.get(b"PITOT_HISTORY").is_some() {
+        return path("PITOT_HISTORY"); // empty: no history file
     }
     let home = path("HOME");
     // Where the first version had it.

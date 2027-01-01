@@ -1,7 +1,7 @@
 //! Commands implemented by the shell itself.
 
 use crate::ast::Bytes;
-use crate::env::split_assignment;
+use crate::env::{Env, split_assignment};
 use crate::exec::{Shell, find_command};
 use crate::flight::{self, Stage};
 use crate::jobs::State;
@@ -128,6 +128,21 @@ fn fail(io: &Fds, msg: &str) -> i32 {
     1
 }
 
+/// For a use of a builtin that is not supported. As with syntax, what follows
+/// may rely on it.
+fn refuse(sh: &mut Shell, io: &Fds, msg: &str) -> i32 {
+    io.error(msg);
+    sh.give_up();
+    2
+}
+
+/// For a special builtin that was used correctly and failed.
+fn fail_special(sh: &mut Shell, io: &Fds, msg: &str) -> i32 {
+    io.error(msg);
+    sh.special_failed = true;
+    2
+}
+
 fn usage(io: &Fds, msg: &str) -> i32 {
     io.error(&format!("usage: {msg}"));
     2
@@ -152,10 +167,8 @@ fn exit(sh: &mut Shell, args: &[Bytes], io: &Fds) -> i32 {
                 2
             }
         },
-        _ => {
-            sh.give_up(); // the one thing that is clear is that it should end
-            return usage(io, "exit [N]");
-        }
+        // The one thing that is clear is that it should end.
+        _ => return refuse(sh, io, "usage: exit [N]"),
     };
     if !sh.may_exit() {
         return 1;
@@ -179,63 +192,73 @@ fn type_(sh: &mut Shell, args: &[Bytes], io: &Fds) -> i32 {
     status
 }
 
-/// `command NAME ...` never gets here: without functions to skip it means the
-/// same as `NAME ...`, and is replaced by that when the words are expanded.
+/// `command NAME ...` never gets here: there are no functions to skip, so the
+/// executor drops the word `command` and runs the rest.
 fn command(sh: &mut Shell, args: &[Bytes], io: &Fds) -> i32 {
+    let names = |rest: &[Bytes]| {
+        rest.strip_prefix(&[b"--".to_vec()])
+            .unwrap_or(rest)
+            .to_vec()
+    };
     match args {
         [] => 0,
-        [flag, name] if flag == b"-v" => {
-            if find(name).is_some() {
-                print(io, "command", [name.as_slice(), b"\n"].concat())
-            } else if let Ok(path) = find_command(&sh.env, name) {
-                print(io, "command", [path.as_slice(), b"\n"].concat())
-            } else {
-                127
+        [end] if end == b"--" => 0,
+        [flag, rest @ ..] if flag == b"-v" => {
+            let names = names(rest);
+            let mut status = if names.is_empty() { 0 } else { 127 };
+            for name in names {
+                let path = if find(&name).is_some() {
+                    name
+                } else if let Ok(path) = find_command(&sh.env, &name) {
+                    path
+                } else {
+                    continue;
+                };
+                status = print(io, "command", [path.as_slice(), b"\n"].concat());
             }
+            status
         }
-        [flag, names @ ..] if flag == b"-V" => type_(sh, names, io),
-        _ => usage(io, "command [-v | -V] NAME"),
+        [flag, rest @ ..] if flag == b"-V" => type_(sh, &names(rest), io),
+        _ => refuse(
+            sh,
+            io,
+            "usage: command [-v | -V] NAME, or command NAME [ARG]...",
+        ),
     }
 }
 
 /// `. FILE` runs the commands in a file as if they had been typed here.
 fn source(sh: &mut Shell, args: &[Bytes], io: &Fds) -> i32 {
     let [name] = args else {
-        return usage(io, ". FILE");
+        return refuse(sh, io, "usage: . FILE (arguments are not supported)");
     };
     let mut path = name.clone();
     if !name.contains(&b'/') {
         // Unlike a command, the file need not be executable. As in bash, the
         // current directory comes last.
         let dirs = sh.env.get(b"PATH").unwrap_or_default();
-        let mut paths = dirs.split(|&c| c == b':').map(|d| [d, b"/", name].concat());
+        let dirs = dirs.split(|&c| c == b':');
+        let mut paths = dirs.map(|d| [if d.is_empty() { b"." } else { d }, b"/", name].concat());
         let is_file = |p: &Bytes| std::path::Path::new(OsStr::from_bytes(p)).is_file();
         path = paths.find(is_file).unwrap_or(path);
     }
     match std::fs::read(OsStr::from_bytes(&path)) {
-        Ok(text) => run_text(sh, ".", text, io),
+        Ok(text) => sh.run_text(text),
         Err(e) => {
             let reason = Errno::from_raw(e.raw_os_error().unwrap_or(0));
-            io.error(&format!("{}: {}", text(name), sys::reason(reason)));
-            sh.give_up();
-            2
+            let msg = format!("{}: {}", text(name), sys::reason(reason));
+            fail_special(sh, io, &msg)
         }
     }
 }
 
-fn eval(sh: &mut Shell, args: &[Bytes], io: &Fds) -> i32 {
-    run_text(sh, "eval", args.join(&b' '), io)
+fn eval(sh: &mut Shell, args: &[Bytes], _: &Fds) -> i32 {
+    sh.run_text(args.join(&b' '))
 }
 
-fn run_text(sh: &mut Shell, name: &str, text: Bytes, io: &Fds) -> i32 {
-    if !io.is_empty() {
-        // The shell's own descriptors never change, so there is no way to
-        // redirect the commands in the text.
-        io.error(&format!("{name}: cannot be redirected here"));
-        sh.give_up();
-        return 2;
-    }
-    sh.run_text(text)
+/// Builtins that run other commands in the shell itself.
+pub fn runs_text(name: &[u8]) -> bool {
+    matches!(name, b"." | b"eval" | b"source")
 }
 
 fn shift(sh: &mut Shell, args: &[Bytes], io: &Fds) -> i32 {
@@ -249,12 +272,8 @@ fn shift(sh: &mut Shell, args: &[Bytes], io: &Fds) -> i32 {
             sh.env.args.drain(1..=n);
             0
         }
-        Some(_) => {
-            io.error("shift: there are not that many arguments");
-            sh.give_up();
-            2
-        }
-        None => usage(io, "shift [N]"),
+        Some(_) => fail_special(sh, io, "shift: there are not that many arguments"),
+        None => fail_special(sh, io, "usage: shift [N]"),
     }
 }
 
@@ -273,11 +292,11 @@ fn umask(sh: &mut Shell, args: &[Bytes], io: &Fds) -> i32 {
                 umask(mode);
                 return 0;
             }
-            io.error(&format!("umask: {}: not an octal mask", text(mask)));
-            sh.give_up(); // or files would be created with the wrong mode
-            2
+            // Going on would create files with the wrong mode.
+            let msg = format!("umask: {}: not an octal mask", text(mask));
+            refuse(sh, io, &msg)
         }
-        _ => usage(io, "umask [MASK]"),
+        _ => refuse(sh, io, "usage: umask [MASK]"),
     }
 }
 
@@ -473,15 +492,22 @@ fn resume_job(sh: &mut Shell, args: &[Bytes], io: &Fds, name: &str, foreground: 
     sh.continue_job(id, foreground)
 }
 
-/// `kill [-s NAME | -NAME | -NUMBER] TARGET...`, built in so that a target can
-/// be a job, as in `kill %1`.
+/// Whether the shell runs this command itself. Its own `kill` is there for jobs.
+/// Otherwise the program is used, which knows more signals and options, unless
+/// the system has none.
+pub fn handles(env: &Env, argv: &[Bytes]) -> bool {
+    let job = |a: &Bytes| a.starts_with(b"%");
+    argv.first().is_some_and(|name| {
+        let program = || name == b"kill" && find_command(env, name).is_ok();
+        find(name).is_some() && (argv.iter().any(job) || !program())
+    })
+}
+
+/// `kill [-s NAME | -NAME | -NUMBER] TARGET...`, where a target is a job, as in
+/// `kill %1`, or a process.
 fn kill(sh: &mut Shell, args: &[Bytes], io: &Fds) -> i32 {
     let words: Vec<_> = args.iter().map(|a| text(a)).collect();
     let words: Vec<&str> = words.iter().map(AsRef::as_ref).collect();
-    if words == ["-l"] {
-        let names: Vec<&str> = Signal::iterator().map(|s| &s.as_str()[3..]).collect();
-        return print(io, "kill", names.join(" ") + "\n");
-    }
     let (name, targets) = match words.as_slice() {
         ["-s", name, rest @ ..] => (*name, rest),
         ["--", ..] => ("TERM", words.as_slice()),
@@ -507,15 +533,18 @@ fn kill(sh: &mut Shell, args: &[Bytes], io: &Fds) -> i32 {
     status
 }
 
-/// Accepts `9`, `KILL` and `SIGKILL`. `Some(None)` is 0, which only checks
-/// whether the process exists.
+/// Accepts `9`, `KILL`, `SIGKILL` and `kill`. `Some(None)` is 0, which only
+/// checks whether the process exists.
 fn parse_signal(name: &str) -> Option<Option<Signal>> {
     if name == "0" {
         return Some(None);
     }
     let found = match name.parse::<i32>() {
         Ok(number) => Signal::try_from(number),
-        Err(_) => format!("SIG{}", name.trim_start_matches("SIG")).parse(),
+        Err(_) => {
+            let name = name.to_ascii_uppercase();
+            format!("SIG{}", name.trim_start_matches("SIG")).parse()
+        }
     };
     found.ok().map(Some)
 }
@@ -526,7 +555,8 @@ fn kill_one(sh: &Shell, target: &str, signal: Option<Signal>) -> Result<(), Stri
         let pid = target.parse().map_err(|_| "not a process ID or %job")?;
         return send(pid, signal);
     }
-    let id = sh.jobs.find(Some(target)).map_err(|_| "no such job")?;
+    let id = sh.jobs.find(Some(target));
+    let id = id.map_err(|e| e.replace(&format!("{target}: "), ""))?;
     let job = sh.jobs.get(id).ok_or("no such job")?;
     // With job control, a negative number means the whole process group.
     let pids: Vec<i32> = match job.pgid {
@@ -655,13 +685,23 @@ fn flight(sh: &mut Shell, args: &[Bytes], io: &Fds) -> i32 {
     }
 }
 
+/// For `flight` and `peek`, which must be about the pipeline before them.
 fn last_stages(sh: &mut Shell) -> Result<Vec<Stage>, String> {
+    if sh.flight.skipped {
+        sh.flight.last = None;
+    }
+    recorded_stages(sh)
+}
+
+fn recorded_stages(sh: &mut Shell) -> Result<Vec<Stage>, String> {
     // A stage that has just failed must not pass for one that is still running,
     // nor its output for complete.
     let control = sh.term.is_some();
     while sh.jobs.collect(false, control) == Ok(true) {}
     let Some(last) = &sh.flight.last else {
-        let hint = if sh.flight.enabled {
+        let hint = if sh.flight.skipped {
+            " (pipelines in a subshell are not recorded)"
+        } else if sh.flight.enabled {
             ""
         } else {
             " (the recorder is off; turn it on with `flight on`)"
@@ -737,10 +777,10 @@ const RESUME_USAGE: &str = "usage: resume [--partial] STAGE | command ...";
 
 /// Checks `resume N` before anything is started, and returns stages 1 to N of
 /// the last recording. Refuses incomplete data unless told otherwise.
-pub fn resume_source(sh: &mut Shell, argv: &[Bytes]) -> Result<Vec<Stage>, String> {
-    let (partial, n) = parse_resume(&argv[1..]).ok_or(RESUME_USAGE)?;
+pub fn resume_source(sh: &mut Shell, args: &[Bytes]) -> Result<Vec<Stage>, String> {
+    let (partial, n) = parse_resume(args).ok_or(RESUME_USAGE)?;
     let fail = |msg| format!("resume: {msg}");
-    let mut stages = last_stages(sh).map_err(fail)?;
+    let mut stages = recorded_stages(sh).map_err(fail)?;
     let i = stage_index(&stages, &n).map_err(fail)?;
     let why = stages[i].capture.as_ref().and_then(|c| c.explain(i + 1));
     if let Some(why) = why.filter(|_| !partial) {
@@ -755,17 +795,23 @@ pub fn resume_source(sh: &mut Shell, argv: &[Bytes]) -> Result<Vec<Stage>, Strin
 }
 
 /// The first stage of `resume N | ...`: feeds the kept data to the new stages.
-/// `resume_source` has already checked the arguments.
+/// Normally `resume_source` has passed before the pipeline was started. It is
+/// asked again for `eval "resume N" | ...`, where the shell could not see this
+/// command, because incomplete data must not get through there either.
 fn resume(sh: &mut Shell, args: &[Bytes], io: &Fds) -> i32 {
-    if sh.in_pipeline
-        && let Some((_, n)) = parse_resume(args)
-        && let Ok(stages) = last_stages(sh)
-        && let Ok(i) = stage_index(&stages, &n)
-    {
-        return copy_capture(&stages[i], io);
+    let stages = if sh.in_pipeline {
+        resume_source(sh, args)
+    } else {
+        Err(RESUME_USAGE.into())
+    };
+    match stages.as_deref() {
+        Ok([.., last]) => copy_capture(last, io),
+        Ok([]) => 2,
+        Err(msg) => {
+            io.error(msg);
+            2
+        }
     }
-    io.error(RESUME_USAGE);
-    2
 }
 
 #[cfg(test)]
@@ -782,7 +828,7 @@ mod tests {
 
     #[test]
     fn signals_by_name_and_number() {
-        for name in ["9", "KILL", "SIGKILL"] {
+        for name in ["9", "KILL", "SIGKILL", "kill"] {
             assert_eq!(parse_signal(name), Some(Some(Signal::SIGKILL)), "{name}");
         }
         assert_eq!(parse_signal("0"), Some(None));

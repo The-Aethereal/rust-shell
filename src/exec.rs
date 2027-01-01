@@ -32,9 +32,11 @@ pub struct Shell {
     pub term: Option<Terminal>,
     /// Set by `exit`.
     pub exit: Option<i32>,
-    /// Do not record: the current line started with a space, or this is a
-    /// subshell.
+    /// The current line started with a space: do not record it.
     pub private: bool,
+    /// This is a forked copy of the shell. It does not record, because its
+    /// recordings would be gone when it ends.
+    pub subshell: bool,
     pub history: Vec<String>,
     /// The user was told about stopped jobs, so the next `exit` goes through.
     pub exit_warned: bool,
@@ -42,6 +44,13 @@ pub struct Shell {
     pub in_pipeline: bool,
     /// How many `.` and `eval` commands are being run inside each other.
     pub nesting: usize,
+    /// Something was refused, so the rest of the line must not run.
+    pub abandoned: bool,
+    /// Set by a special builtin that failed. That ends a script, unless the
+    /// builtin was run by `command`.
+    pub special_failed: bool,
+    /// The script or line is ending because of such a failure.
+    pub ending_by_failure: bool,
 }
 
 /// The terminal and how the shell wants it configured.
@@ -91,9 +100,16 @@ impl Terminal {
         let _ = tcsetpgrp(&self.fd, self.previous);
     }
 
+    /// Hands the terminal from the shell to a job. Every stage does this for its
+    /// job, and the shell as well, so all but the first are late. By then a stage
+    /// that is a shell itself, as in `bash | tee log`, may have given the
+    /// terminal to a job of its own, and should not lose it again. Between the
+    /// two calls that could still happen, but no system call does both.
     fn give_to(&self, pgid: Pid) {
-        // Fails only if the whole group has already exited.
-        let _ = tcsetpgrp(&self.fd, pgid);
+        if tcgetpgrp(&self.fd) == Ok(self.pgid) {
+            // Fails only if the whole group has already exited.
+            let _ = tcsetpgrp(&self.fd, pgid);
+        }
     }
 
     /// Takes the terminal back after a job ends or stops, and returns the
@@ -116,6 +132,15 @@ impl Terminal {
 struct Stage<'a> {
     argv: Vec<Bytes>,
     cmd: &'a Command,
+    /// It was written as `command NAME ...`, which makes a special builtin an
+    /// ordinary one.
+    by_command: bool,
+}
+
+impl Stage<'_> {
+    fn is_special(&self) -> bool {
+        !self.by_command && self.argv.first().is_some_and(|n| builtins::is_special(n))
+    }
 }
 
 pub fn warn(msg: &str) {
@@ -131,15 +156,20 @@ impl Shell {
                 enabled: false,
                 limit: flight::DEFAULT_LIMIT,
                 last: None,
+                skipped: false,
             },
             interactive: false,
             term: None,
             exit: None,
             private: false,
+            subshell: false,
             history: Vec::new(),
             exit_warned: false,
             in_pipeline: false,
             nesting: 0,
+            abandoned: false,
+            special_failed: false,
+            ending_by_failure: false,
         }
     }
 
@@ -157,21 +187,24 @@ impl Shell {
     }
 
     /// Ends a script after an error that leaves the rest without a meaning. At a
-    /// prompt the user can see the message and decide.
+    /// prompt it only ends the line: after `$x -e; rm -r build` failed to turn on
+    /// `-e`, the user must be able to decide.
     pub fn give_up(&mut self) {
-        if !self.interactive {
+        if self.interactive {
+            self.abandoned = true;
+        } else {
             self.exit = Some(2);
         }
     }
 
-    /// After `exit`, or Ctrl-C, which abandons the whole line and not just the
-    /// command that was running.
+    /// After `exit`, after something was refused, or after Ctrl-C, which abandons
+    /// the whole line and not just the command that was running.
     pub fn must_stop(&mut self) -> bool {
         if self.interactive && sys::interrupted() {
             self.env.status = 128 + libc::SIGINT;
             return true;
         }
-        self.exit.is_some()
+        self.exit.is_some() || self.abandoned
     }
 
     fn run_and_or(&mut self, list: &AndOr) {
@@ -189,7 +222,7 @@ impl Shell {
     fn run_pipeline(&mut self, p: &Pipeline) -> i32 {
         let stages = self.expand(p);
         let status = match stages.as_slice() {
-            [only] if only.argv.is_empty() || builtins::find(&only.argv[0]).is_some() => {
+            [only] if only.argv.is_empty() || builtins::handles(&self.env, &only.argv) => {
                 self.run_in_shell(only)
             }
             _ => match self.launch(&stages, &p.text, false) {
@@ -197,7 +230,8 @@ impl Shell {
                 Err(status) => status,
             },
         };
-        if p.negated {
+        // Something that was refused is not a success, even with a `!`.
+        if p.negated && !self.abandoned && !self.ending_by_failure {
             i32::from(status == 0)
         } else {
             status
@@ -207,11 +241,23 @@ impl Shell {
     fn expand<'a>(&self, p: &'a Pipeline) -> Vec<Stage<'a>> {
         let expand = |cmd: &'a Command| {
             let mut argv = expand::command(&self.env, &cmd.words);
-            // `command NAME` skips functions, and there are none.
-            while argv.len() > 1 && argv[0] == b"command" && !argv[1].starts_with(b"-") {
-                argv.remove(0);
+            let mut by_command = false;
+            while argv.len() > 1 && argv[0] == b"command" {
+                let skip = if argv[1] == b"--" && argv.len() > 2 {
+                    2
+                } else if argv[1].starts_with(b"-") {
+                    break; // an option, for the builtin
+                } else {
+                    1
+                };
+                argv.drain(..skip);
+                by_command = true;
             }
-            Stage { argv, cmd }
+            Stage {
+                argv,
+                cmd,
+                by_command,
+            }
         };
         p.commands.iter().map(expand).collect()
     }
@@ -219,24 +265,45 @@ impl Shell {
     /// Runs a builtin, or a command with only assignments and redirections,
     /// in the shell process itself.
     fn run_in_shell(&mut self, stage: &Stage) -> i32 {
+        let first = stage.argv.first();
+        if !stage.cmd.redirs.is_empty()
+            && let Some(name) = first.filter(|n| builtins::runs_text(n))
+        {
+            // The shell's own descriptors never change, so there is no way to
+            // redirect the commands in the text. Said before a file is emptied.
+            let name = String::from_utf8_lossy(name);
+            warn(&format!("{name}: cannot be redirected here"));
+            self.give_up();
+            return 2;
+        }
         let Some(fds) = Fds::open(&self.env, &stage.cmd.redirs) else {
             // POSIX: for a special builtin this error ends a script.
-            let special = stage.argv.first().is_some_and(|n| builtins::is_special(n));
-            if special {
+            if stage.is_special() {
+                self.ending_by_failure = true;
                 self.give_up();
+                return 2;
             }
-            return if special { 2 } else { 1 };
+            return 1;
         };
-        let Some(name) = stage.argv.first() else {
+        if first.is_none() {
             self.assign(stage.cmd, false);
             return 0;
-        };
+        }
         let names = stage.cmd.assigns.iter().map(|(name, _)| name);
         let saved: Vec<_> = names.map(|n| (n, self.env.save(n))).collect();
         self.assign(stage.cmd, true);
         let status = builtins::run(self, &stage.argv, &fds);
+        if std::mem::take(&mut self.special_failed) && stage.is_special() {
+            self.ending_by_failure = true;
+            self.give_up();
+        }
+        if stage.by_command && std::mem::take(&mut self.ending_by_failure) {
+            // It failed in a file or string that `command` runs, and ends there.
+            self.exit = None;
+            self.abandoned = false;
+        }
         // POSIX: assignments before a special builtin stay in effect.
-        if !builtins::is_special(name) {
+        if !stage.is_special() {
             for (name, var) in saved {
                 self.env.restore(name, var);
             }
@@ -345,6 +412,15 @@ impl Shell {
             }
         }
         drop(blocked);
+        if self.subshell && stages.len() > 1 && !looks_back(&stages[0]) {
+            // `flight` must not show an older pipeline in place of this one. Only
+            // now, because the pipeline may begin with `resume`, which may also
+            // be used again.
+            self.flight.skipped = true;
+            if !is_resume(&stages[0]) {
+                self.flight.last = None;
+            }
+        }
 
         let relay_pid = relay.as_ref().map(|r| r.pid);
         let recording = relay.map(|relay| {
@@ -389,11 +465,8 @@ impl Shell {
         resumed: bool,
         epoch: Instant,
     ) -> (Plumbing, Option<Relay>) {
-        let looks_back = matches!(
-            stages[0].argv.first().map(Vec::as_slice),
-            Some(b"peek" | b"flight")
-        );
-        if self.flight.enabled && !self.private && stages.len() > 1 && !looks_back {
+        let wanted = self.flight.enabled && !self.private && !self.subshell;
+        if wanted && stages.len() > 1 && !looks_back(&stages[0]) {
             let mut limits = vec![self.flight.limit; stages.len() - 1];
             if resumed {
                 limits[0] = 0; // this data is already in the reused capture
@@ -408,14 +481,13 @@ impl Shell {
 
     /// For `resume N | ...`, the stages up to N of the last recording.
     fn resume_base(&mut self, stages: &[Stage]) -> Result<Vec<flight::Stage>, String> {
-        let is_resume = |s: &Stage| s.argv.first().is_some_and(|a| a == b"resume");
         if stages.iter().skip(1).any(is_resume) {
             return Err("resume: must be the first stage of a pipeline".into());
         }
         if !is_resume(&stages[0]) || stages.len() == 1 {
             return Ok(Vec::new());
         }
-        builtins::resume_source(self, &stages[0].argv)
+        builtins::resume_source(self, &stages[0].argv[1..])
     }
 
     /// Puts a child in its job's process group. Parent and child both do this,
@@ -455,9 +527,7 @@ impl Shell {
                 let _ = sys::dup_onto(null, 0);
             }
         }
-        // Nobody could ask a subshell for a recording. Whether the recorder is on
-        // stays as it is, because `flight | cat` reports it.
-        self.private = true;
+        self.subshell = true;
     }
 
     /// Runs one pipeline stage in its own process.
@@ -478,10 +548,10 @@ impl Shell {
             sys::exit_now(1);
         }
         self.assign(stage.cmd, true);
-        let Some(name) = stage.argv.first() else {
+        if stage.argv.is_empty() {
             sys::exit_now(0)
-        };
-        if builtins::find(name).is_some() {
+        }
+        if builtins::handles(&self.env, &stage.argv) {
             let status = builtins::run(self, &stage.argv, &Fds::default());
             sys::exit_now(self.exit.unwrap_or(status));
         }
@@ -614,6 +684,16 @@ impl Shell {
             self.final_status(&job, job.state());
         }
     }
+}
+
+fn is_resume(stage: &Stage) -> bool {
+    stage.argv.first().is_some_and(|a| a == b"resume")
+}
+
+/// These show the last recording and do not replace it.
+fn looks_back(stage: &Stage) -> bool {
+    let name = stage.argv.first().map(Vec::as_slice);
+    matches!(name, Some(b"peek" | b"flight"))
 }
 
 fn cannot_start(e: Errno) -> i32 {

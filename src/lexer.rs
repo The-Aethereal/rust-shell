@@ -44,9 +44,9 @@ pub struct Token {
 }
 
 // Longest first, so that `&&` is not read as two `&`.
-const OPERATORS: [&str; 20] = [
-    "<<", "<>", "<(", ">(", "&>", "&&", "||", ">>", ">&", "<&", ">|", ";;", "|", "&", ";", "<",
-    ">", "\n", "(", ")",
+const OPERATORS: [&str; 21] = [
+    "<<", "<>", "<(", ">(", "&>>", "&>", "&&", "||", ">>", ">&", "<&", ">|", ";;", "|", "&", ";",
+    "<", ">", "\n", "(", ")",
 ];
 
 /// Holds the source of one command and turns it into tokens.
@@ -67,6 +67,16 @@ pub struct Lexer {
     joins_next_line: bool,
     /// There is no next line.
     at_end: bool,
+    /// A `${` whose body has a newline. It can only be refused, but not before
+    /// its end is known, or the lines after it would run as commands.
+    bad_brace: Option<BadBrace>,
+}
+
+struct BadBrace {
+    start: usize,
+    /// How far its `}` has been looked for, and how many are missing.
+    from: usize,
+    depth: usize,
 }
 
 #[derive(Default)]
@@ -110,6 +120,9 @@ impl Lexer {
     }
 
     fn run(&mut self) -> Result<(), SyntaxError> {
+        if self.bad_brace.is_some() {
+            return self.refuse_brace();
+        }
         loop {
             if self.word.is_none() {
                 self.skip_blanks();
@@ -122,6 +135,9 @@ impl Lexer {
                         "<<" => return invalid("here-documents (`<<`) are not supported"),
                         "<>" => return invalid("`<>` is not supported"),
                         "<(" | ">(" => return invalid("process substitution is not supported"),
+                        "&>>" => {
+                            return invalid("`&>>` is not supported (use `>>file 2>&1`)");
+                        }
                         // To sh this is `&` and then `>`, which is never what is
                         // meant.
                         "&>" => return invalid("`&>` is not supported (use `>file 2>&1`)"),
@@ -137,6 +153,10 @@ impl Lexer {
                 }
                 if let Some(tok) = tok {
                     let end = self.pos;
+                    let newline = Tok::Op("\n");
+                    if tok == newline && self.toks.last().is_some_and(|t| t.tok == newline) {
+                        continue; // one is enough for any number of blank lines
+                    }
                     self.toks.push(Token { tok, start, end });
                     continue;
                 }
@@ -152,9 +172,6 @@ impl Lexer {
             if result.is_err() || self.joins_next_line {
                 self.word = Some(word);
                 return result;
-            }
-            if has_braces(&word.text.0) {
-                return invalid("brace expansion is not supported (quote the `{`)");
             }
             self.toks.push(Token {
                 tok: Tok::Word(Word(word.text.0)),
@@ -337,7 +354,28 @@ impl Lexer {
         Ok(())
     }
 
+    fn refuse_brace(&mut self) -> Result<(), SyntaxError> {
+        let Some(brace) = &mut self.bad_brace else {
+            return Ok(());
+        };
+        while let Some(c) = self.src.get(brace.from) {
+            brace.from += 1;
+            match c {
+                b'{' if self.src[..brace.from].ends_with(b"${") => brace.depth += 1,
+                b'}' => brace.depth -= 1,
+                _ => {}
+            }
+            if brace.depth == 0 {
+                let text = String::from_utf8_lossy(&self.src[brace.start..brace.from]);
+                let text = text.replace('\n', " ");
+                return invalid(format!("`{text}`: only `${{name}}` is supported"));
+            }
+        }
+        incomplete("unclosed `${`")
+    }
+
     fn parameter(&mut self, quoted: bool) -> Result<Option<Param>, SyntaxError> {
+        let start = self.pos;
         self.pos += 1;
         Ok(Some(match self.peek() {
             Some(b'(') => return invalid("command substitution and arithmetic are not supported"),
@@ -346,7 +384,15 @@ impl Lexer {
             Some(b'\'' | b'"') if !quoted => return invalid("`$'...'` is not supported"),
             Some(b'{') => {
                 self.pos += 1;
-                let body = self.eat_while(|c| c != b'}');
+                let body = self.eat_while(|c| c != b'}' && c != b'\n');
+                if self.peek() == Some(b'\n') {
+                    self.bad_brace = Some(BadBrace {
+                        start,
+                        from: self.pos,
+                        depth: 1,
+                    });
+                    self.refuse_brace()?;
+                }
                 if self.peek().is_none() {
                     return incomplete("unclosed `${`");
                 }
@@ -372,37 +418,6 @@ impl Lexer {
             None => return Ok(None),
         }))
     }
-}
-
-/// Whether bash would expand braces in this word, as in `a{b,c}` or `{1..3}`.
-/// sh takes them as they are, but someone who types them expects more. `{}` and
-/// `HEAD@{1}` mean the same everywhere.
-fn has_braces(parts: &[Part]) -> bool {
-    let mut open = false;
-    let mut list = false;
-    let mut last = 0;
-    for part in parts {
-        let Part::Lit {
-            text,
-            quoted: false,
-        } = part
-        else {
-            last = 0;
-            continue;
-        };
-        for &c in text {
-            match c {
-                b'{' => (open, list) = (true, false),
-                b',' => list |= open,
-                b'.' => list |= open && last == b'.',
-                b'}' if list => return true,
-                b'}' => open = false,
-                _ => {}
-            }
-            last = c;
-        }
-    }
-    false
 }
 
 fn special_param(c: u8) -> Option<Param> {
@@ -570,22 +585,12 @@ mod tests {
         }
         for src in [
             "a << b", "$(ls)", "`ls`", "${a:-b}", "a\0b", "$-", "$[1]", "$'a'", "a$\"b\"", "a &>b",
-            "a <(b)", "{a,b}", "a{,b}c", "{1..3}", "{$x,'b'}", "{a}{b,c}",
+            "a <(b)",
         ] {
             assert!(
                 matches!(lex(src.as_bytes()), Err(SyntaxError::Invalid(_))),
                 "{src}"
             );
-        }
-    }
-
-    #[test]
-    fn braces_that_expand_to_nothing_else_are_plain_text() {
-        for src in [
-            "{}", "HEAD@{1}", "{a}", "'{a,b}'", "\\{a,b}", "{a','b}", "a,b", "}a,b{", "{1.3}",
-            "\"$'\"",
-        ] {
-            assert_eq!(toks(src).len(), 1, "{src}");
         }
     }
 

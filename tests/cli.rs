@@ -285,7 +285,7 @@ fn kill_sends_signals_to_processes_and_jobs() {
         ("sleep 30 & kill $!; wait $!; echo $?", "143\n"),
         ("sleep 30 & kill -9 $!; wait $!; echo $?", "137\n"),
         (
-            "sleep 30 & kill -s TERM x $! 2>f; echo $?; wait $!; echo $?; grep -c 'kill: x: ' f",
+            "sleep 30 & kill -s TERM x %1 2>f; echo $?; wait $!; echo $?; grep -c 'kill: x: ' f",
             "1\n143\n1\n",
         ),
         (
@@ -293,9 +293,19 @@ fn kill_sends_signals_to_processes_and_jobs() {
             "137\n",
         ),
         ("sleep 30 & kill -0 $! && kill -- $! && echo a; wait", "a\n"),
-        ("kill -l | grep -c 'INT.*KILL'", "1\n"),
+        // What the builtin does not know goes to the program.
         (
-            "kill 2>f || kill %1 2>>f || kill x 2>>f || kill -NO $$ 2>>f || grep -c . f",
+            "sleep 30 & PATH=/nosuch; kill $!; wait $!; echo $?",
+            "143\n",
+        ),
+        ("sleep 30 & kill -s term $!; wait $!; echo $?", "143\n"),
+        ("sleep 30 & kill -s term %1; wait $!; echo $?", "143\n"),
+        (
+            "sleep 30 & sleep 31 & kill %sleep 2>f; kill %1 %2; grep -c ambiguous f",
+            "1\n",
+        ),
+        (
+            "kill %1 2>f || kill -NO %1 2>>f || kill -9 x %1 2>>f || grep -c . f",
             "4\n",
         ),
         (
@@ -525,6 +535,9 @@ fn unsupported_syntax_is_refused() {
         ("if true; then ls; fi", "`if`"),
         ("for x in a; do ls; done", "`for`"),
         ("while true; do ls; done", "`while`"),
+        ("select x in a; do ls; done", "`select`"),
+        ("coproc ls", "`coproc`"),
+        ("echo ${x:-a\nb}", "only `${name}`"),
         ("case a in a) ls;; esac", "not supported"),
         ("{ ls; }", "`{`"),
         ("(ls)", "subshells"),
@@ -534,6 +547,7 @@ fn unsupported_syntax_is_refused() {
         ("cat <(ls)", "process substitution"),
         ("ls &>f", "`&>`"),
         ("mkdir a{b,c}", "brace expansion"),
+        ("ls &>>f", "use `>>file 2>&1`"),
         ("echo $'a'", "`$'...'`"),
         ("echo $-", "`$-`"),
     ] {
@@ -583,6 +597,7 @@ fn what_cannot_be_redirected_or_understood_is_refused() {
     let dir = Dir::new();
     dir.write("s", "echo in\n");
     dir.write("self", ". ./self\n");
+    dir.write("f", "precious");
     for (script, message) in [
         (". ./s >f; echo no", ".: cannot be redirected here"),
         (
@@ -593,11 +608,16 @@ fn what_cannot_be_redirected_or_understood_is_refused() {
         ("umask 1777; echo no", "umask: 1777: not an octal mask"),
         (". ./self; echo no", "too many `.`"),
         (". ./nosuch; echo no", "./nosuch: No such file or directory"),
+        ("command -p set -e; echo no", "usage: command"),
+        (". ./s argument; echo no", "arguments are not supported"),
+        ("umask 022 x; echo no", "usage: umask"),
     ] {
         let out = dir.run(&["-c", script]);
         assert_eq!((out.stdout.as_str(), out.status), ("", 2), "{script}");
         assert!(out.stderr.contains(message), "{script}: {}", out.stderr);
     }
+    let kept = fs::read_to_string(dir.path.join("f")).unwrap();
+    assert_eq!(kept, "precious"); // refused before the file was emptied
     // In a pipeline the redirection applies to the stage's own process.
     assert_eq!(
         dir.run(&["-c", ". ./s 2>&1 | cat; source s"]).stdout,
@@ -606,12 +626,13 @@ fn what_cannot_be_redirected_or_understood_is_refused() {
     assert_eq!(dir.run(&["-c", "shift; echo no"]).stdout, "");
 }
 
-/// Compares the time for four times the input, not with a fixed limit. Linear
-/// growth gives a factor of about 4, and quadratic growth about 16.
+/// Compares the time for 16 times the input, not with a fixed limit. Linear
+/// growth gives a factor of up to 16, and quadratic growth about 256, which
+/// leaves room for a busy machine.
 #[test]
 fn time_grows_in_proportion_to_the_input() {
     type Generate = fn(usize) -> String;
-    let cases: [(&str, Generate); 6] = [
+    let cases: [(&str, Generate); 9] = [
         ("continued lines", |n| format!(": {}\n", "a \\\n".repeat(n))),
         ("a quoted string", |n| {
             format!(": '{}'\n", "some text\n".repeat(n))
@@ -622,6 +643,15 @@ fn time_grows_in_proportion_to_the_input() {
         ("a long list", |n| format!("{}:\n", ": &&\n".repeat(n))),
         ("a long pipeline refused at its end", |n| {
             format!("{}| :\n", ": |\n".repeat(n))
+        }),
+        ("blank lines in a list", |n| {
+            format!(": &&\n{}:\n", "\n".repeat(n))
+        }),
+        ("an unclosed brace", |n| {
+            format!(": ${{x\n{}", ": a\n".repeat(n))
+        }),
+        ("open braces in a word", |n| {
+            format!(": {}\n", "{$x".repeat(n))
         }),
         ("many commands", |n| ": a b\n".repeat(n)),
     ];
@@ -636,11 +666,11 @@ fn time_grows_in_proportion_to_the_input() {
         (0..3).map(|_| run()).min().unwrap()
     };
     for (name, generate) in cases {
-        let (small, large) = (time(&generate(2_000)), time(&generate(8_000)));
+        let (small, large) = (time(&generate(1_000)), time(&generate(16_000)));
         let factor = large.as_secs_f64() / small.as_secs_f64();
         assert!(
-            factor < 9.0,
-            "{name}: {small:?}, then {large:?} for 4 times as much"
+            factor < 64.0,
+            "{name}: {small:?}, then {large:?} for 16 times as much"
         );
     }
 }

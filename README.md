@@ -48,10 +48,10 @@ Use pitot **next to your usual shell**: start it when you build or debug a pipel
 It has pipelines, redirections, variables, globbing, job control, history and completion. It does not have:
 
 - `if`, loops, functions, `$(...)`, arithmetic or here-documents
-- aliases, a startup file or a custom prompt
-- `set`, `read`, `trap`, `exec` and some other builtins
+- aliases, `set`, `read`, `trap`, `exec` and some other builtins
+- a startup file or a custom prompt: `PS1` has no effect
 
-pitot says so when you use one of these, and does not run the line. Scripts for bash or sh are best left to bash and sh: `sh script.sh` works in pitot like any other command. The full list is under [known limits](#known-limits).
+When you use something from the first two lines, pitot says so and does not run the line. Scripts for bash or sh are best left to bash and sh: `sh script.sh` works in pitot like any other command. The full list is under [known limits](#known-limits).
 
 ## At a glance
 
@@ -62,7 +62,7 @@ pitot says so when you use one of these, and does not run the line. Scripts for 
 | **Honest about its data** | 46 tests for the recorder, several of which try to make it present partial data as complete | [`recorder.rs`](tests/recorder.rs) |
 | **Small unsafe surface** | 10 `unsafe` blocks, all in one file, each with a written justification | [`sys.rs`](src/sys.rs) |
 | **Measured** | Benchmarks against dash and bash, including the case where the recorder is 2.4 times slower | [Benchmarks](#benchmarks) |
-| **Portable** | Every push is tested on Linux and macOS | [CI](https://github.com/The-Aethereal/rust-shell/actions/workflows/ci.yml) |
+| **Portable** | Every pull request and every push to `main` is tested on Linux and macOS | [CI](https://github.com/The-Aethereal/rust-shell/actions/workflows/ci.yml) |
 | **Documentation that runs** | Each `$` example in this file is executed by a test and its output compared | [`readme.rs`](tests/readme.rs) |
 
 It is about 3,700 lines of Rust without comments and tests. The only sizeable dependency is `rustyline`, for line editing. Process, signal and job control are the project's own code.
@@ -92,7 +92,7 @@ cargo install --locked --git https://github.com/The-Aethereal/rust-shell
 pitot
 ```
 
-Do not use `cargo install pitot`: on crates.io that name belongs to an unrelated program. To remove pitot, run `cargo uninstall pitot` and delete `~/.local/state/pitot`.
+Do not use `cargo install pitot`: on crates.io that name belongs to an unrelated program. To remove pitot, run `cargo uninstall pitot`, or delete the binary, and then delete its history in `~/.local/state/pitot`.
 
 To repeat the demo at the top, which uses the script [`demo/fetch-logs`](demo/fetch-logs), run pitot from a copy of the repository:
 
@@ -436,7 +436,7 @@ What the recorder is for: changing the last stages of a pipeline whose first sta
 | Variable | Meaning |
 |---|---|
 | `PITOT_FLIGHT` | `on`, `off`, or a size that also turns the recorder on |
-| `PITOT_HISTORY` | The history file. The default is `~/.local/state/pitot/history`, or `pitot/history` in `$XDG_STATE_HOME`. An existing `~/.pitot_history` is still used |
+| `PITOT_HISTORY` | The history file. The default is `~/.local/state/pitot/history`, or `pitot/history` in `$XDG_STATE_HOME`. An existing `~/.pitot_history` is still used. If it is empty, the history is not saved |
 
 ## Known limits
 

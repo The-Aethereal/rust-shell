@@ -612,6 +612,41 @@ fn a_limit_keeps_a_prefix() {
     r.assert_note("peek 2 is incomplete: stage 1's output was incomplete");
 }
 
+/// Everywhere but in the foreground, the pipeline is started by a copy of the
+/// shell, which must still find the recording.
+#[test]
+fn resume_in_a_subshell() {
+    for (line, want) in [
+        ("resume 1 | tail -1 && echo ok &\nwait", "3\nok\n"),
+        ("! resume 1 | tail -1 &\nwait", "3\n"),
+        ("resume 1 | tail -1 && resume 1 | head -1 &\nwait", "3\n1\n"),
+        ("eval 'resume 1 | tail -1' | cat", "3\n"),
+        ("resume --partial 1 | tail -1 && echo ok &\nwait", "3\nok\n"),
+    ] {
+        let out = sh_recorded(&format!("seq 3 | cat >/dev/null\n{line}\n"));
+        assert_eq!((&*out.stdout, &*out.stderr), (want, ""), "{line}");
+    }
+}
+
+/// The shell cannot see this `resume` before it starts the pipeline.
+#[test]
+fn a_hidden_resume_refuses_incomplete_data_too() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("s"), "resume 1\n").unwrap();
+    for hidden in ["eval 'resume 1'", ". ./s"] {
+        let script = format!("flight limit 1K\nseq 1000 | tail -1\n{hidden} | cat\n");
+        let out = run_in(dir.path(), &script);
+        assert_eq!(out.stdout, "1000\n", "{hidden}");
+        assert!(
+            out.stderr.contains("resume: incomplete: kept"),
+            "{}",
+            out.stderr
+        );
+        let out = run_in(dir.path(), &format!("seq 3 | cat >f\n{hidden} | cat\n"));
+        assert_eq!((&*out.stdout, &*out.stderr), ("1\n2\n3\n", ""), "{hidden}");
+    }
+}
+
 #[test]
 fn exactly_the_limit_is_complete() {
     let out = sh_recorded("flight limit 6\nseq 3 | cat\npeek 1\nresume 1 | tail -1\n");
@@ -832,6 +867,19 @@ fn no_files_are_left_in_tmpdir() {
 
 // Settings.
 
+/// Not an older pipeline in place of the one that was asked about.
+#[test]
+fn a_subshell_says_that_it_does_not_record() {
+    let out = sh_recorded("seq 3 | tail -1\neval 'seq 9 | wc -l >/dev/null; peek 1' | cat\n");
+    assert_eq!(out.stdout, "3\n");
+    let message = "no pipeline has been recorded (pipelines in a subshell are not recorded)\n";
+    assert!(out.stderr.ends_with(message), "{}", out.stderr);
+    // Not even after `resume`, which leaves the recording for the next one.
+    let out = sh_recorded("seq 3 | tail -1\neval 'resume 1 | tail -1; peek 1' | cat\n");
+    assert_eq!(out.stdout, "3\n3\n");
+    assert!(out.stderr.ends_with(message), "{}", out.stderr);
+}
+
 #[test]
 fn a_report_in_a_pipeline_knows_that_the_recorder_is_on() {
     let out = sh_recorded("flight | cat\nseq 3 | tail -1\nflight | cat\n");
@@ -935,6 +983,14 @@ fn a_file_size_limit_of_zero_does_not_kill_the_shell() {
         out.stderr
     );
     assert!(out.stderr.contains("not recording"), "{}", out.stderr);
+
+    // Whoever starts the shell may have the signal ignored.
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", "trap '' XFSZ; ulimit -f 0; exec \"$0\""])
+        .arg(shell());
+    cmd.current_dir(dir.path());
+    let script = "head -c 9 /dev/zero >f 2>/dev/null\necho $?\n";
+    assert_eq!(run_command(cmd, script.as_bytes()).stdout, "1\n");
 }
 
 /// When a relay dies its readers see an ordinary end-of-file, and exit with 0.
