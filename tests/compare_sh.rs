@@ -409,8 +409,28 @@ const SAME: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "export with assignments",
+        &[
+            "v='x  y'; export a=$v b=\"$v\" c=$v$v; args \"$a\" \"$b\" \"$c\"",
+            "HOME=/h; export a=~/z:~ b='~' c=x~; args $a $b $c",
+            "export a=*; args \"$a\"; v='a=1 b=2'; export $v; args $a $b",
+            "v='x y'; command export a=$v; args \"$a\"; x=1 export a=$v$x; args \"$a\"",
+            "v='p q'; export a=$v >f; export a; args \"$a\"",
+            "v='x y'; export a=$v | cat; export a=$v && sh -c 'echo \"$a\"'",
+        ],
+    ),
+    (
+        "IFS and PPID",
+        &[
+            "old=$IFS; IFS=:; x=a:b; args $x; IFS=$old; y='c d'; args $y",
+            "args \"$IFS\"; sh -c 'echo \"$IFS\"' | wc -c; unset IFS; x='a b'; args $x",
+            "[ \"$PPID\" -gt 1 ] && echo set; sh -c 'echo $PPID' >f; echo $$ | cmp - f; rm f",
+        ],
+    ),
+    (
         "tilde",
         &[
+            "args ~root ~root/x a~root '~root' ~\"root\" ~nosuchuser/x; x=~root:~root/a; args $x",
             "HOME=/h; args ~ ~/a ~/ '~' \"~\" \\~ a~ ~\"\" ~'/a' /~",
             "HOME=/h; x=~; y=~/a; z='~'; args $x $y $z",
             "HOME='/a b*'; args ~ ~/c",
@@ -508,7 +528,6 @@ const SYNTAX_ERRORS: &[&str] = &[
 /// this list does not outlive them.
 const DIFFERS: &[(&str, &str)] = &[
     (r"echo 'a\tb'", "POSIX leaves backslashes in `echo` open"),
-    ("args ~root", "`~user` is not supported and stays as it is"),
     ("printf x >\u{e9}; args ?", "`?` matches a UTF-8 character"),
     ("CDPATH=$PWD/sub; cd deep; pwd", "CDPATH is not supported"),
     ("args $(echo a)", "no command substitution"),

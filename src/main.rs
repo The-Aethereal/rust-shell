@@ -289,7 +289,13 @@ fn run(mut args: Vec<Bytes>) -> i32 {
     // the exit statuses that a shell depends on.
     sys::set_default(Signal::SIGCHLD);
     let mut sh = Shell::new(Env::from_process(args));
-    sh.env.unset(b"IFS"); // POSIX: not taken from the environment
+    // POSIX: not taken from the environment. It must have a value, or restoring
+    // it with `IFS=$old` would turn field splitting off.
+    sh.env.unset(b"IFS");
+    sh.env.set(b"IFS", expand::DEFAULT_IFS.to_vec());
+    sh.env.unset(b"PPID");
+    let parent = nix::unistd::getppid();
+    sh.env.set(b"PPID", parent.to_string().into());
     if let Some(dir) = sh.cwd() {
         sh.env.set(b"PWD", dir);
     }
