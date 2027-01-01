@@ -833,6 +833,17 @@ fn no_files_are_left_in_tmpdir() {
 // Settings.
 
 #[test]
+fn a_report_in_a_pipeline_knows_that_the_recorder_is_on() {
+    let out = sh_recorded("flight | cat\nseq 3 | tail -1\nflight | cat\n");
+    assert_eq!(out.stderr, "pitot: flight: no pipeline has been recorded\n");
+    assert!(
+        !out.stdout.contains("the recorder is off"),
+        "{}",
+        out.stdout
+    );
+}
+
+#[test]
 fn the_recorder_can_be_switched_off_on_and_cleared() {
     let out = run_with(
         None,
@@ -904,6 +915,26 @@ fn a_file_size_limit_does_not_cut_the_pipeline_short() {
     let out = run_command(cmd, script.as_bytes());
     assert_eq!(out.stdout, "100000\n2\n", "{}", out.stderr);
     assert!(out.stderr.contains("resume: incomplete: kept the first"));
+}
+
+/// Even the recorder's counters do not fit in no bytes at all.
+#[test]
+fn a_file_size_limit_of_zero_does_not_kill_the_shell() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", "ulimit -f 0; exec \"$0\""]).arg(shell());
+    cmd.env("PITOT_FLIGHT", "on").current_dir(dir.path());
+    let script = "seq 100000 | tail -1\necho a >f\necho $?\nhead -c 9 /dev/zero >f\necho $?\n";
+    let out = run_command(cmd, script.as_bytes());
+    // Other programs still get the signal, as they would without the shell.
+    let killed = 128 + libc::SIGXFSZ;
+    assert_eq!(
+        out.stdout,
+        format!("100000\n1\n{killed}\n"),
+        "{}",
+        out.stderr
+    );
+    assert!(out.stderr.contains("not recording"), "{}", out.stderr);
 }
 
 /// When a relay dies its readers see an ordinary end-of-file, and exit with 0.

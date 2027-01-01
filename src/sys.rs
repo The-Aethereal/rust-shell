@@ -248,10 +248,11 @@ pub fn install_shell_signals() {
 }
 
 /// Gives a child the default signal behaviour. Ignored signals survive `exec`,
-/// so this must happen before it. SIGPIPE is included because the Rust runtime
-/// ignores it at startup.
+/// so this must happen before it. The shell itself always ignores SIGPIPE (the
+/// Rust runtime does that at startup) and SIGXFSZ (see `main`).
 pub fn reset_signals(interactive: bool) {
     set_default(Signal::SIGPIPE);
+    set_default(Signal::SIGXFSZ);
     if interactive {
         SHELL_SIGNALS.into_iter().for_each(set_default);
     }
