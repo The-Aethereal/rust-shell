@@ -493,6 +493,15 @@ fn an_unclosed_quote_continues_on_the_next_line() {
     assert_eq!(p.expect("$ ").matches("one\r\ntwo three\r\n").count(), 1);
 }
 
+#[test]
+fn a_comment_that_ends_in_a_backslash_is_not_continued() {
+    let mut p = Pty::start();
+    p.line("echo a # note \\");
+    p.expect("\r\n"); // the end of the echoed line
+    let out = p.expect("$ ");
+    assert!(out.contains("a\r\n") && !out.contains("> "), "{out}");
+}
+
 /// Input typed while a command runs waits for the shell.
 #[test]
 fn lines_typed_ahead_all_run() {
@@ -751,12 +760,13 @@ fn a_byte_that_is_not_utf8_does_not_end_the_shell() {
 #[test]
 fn time_spent_stopped_is_not_counted() {
     let mut p = Pty::start();
-    p.line("sh -c 'kill -STOP 0; sleep 0.3; echo x' | cat");
-    p.expect("Stopped");
-    p.expect("$ ");
+    // Ctrl-Z, and not a stage that stops the group: that could come before the
+    // others have joined it, or while a stage is starting its own child.
+    p.start_job("sleep 1 | cat", &["sleep 1", "cat"]);
+    suspend(&mut p);
     p.run("sleep 2");
     p.line("fg");
-    p.expect("x\r\n");
+    p.expect("sleep 1 | cat\r\n");
     p.expect("$ ");
     let report = p.run("flight");
     for row in report.lines().skip(1).take(2) {

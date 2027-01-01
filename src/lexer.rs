@@ -52,13 +52,17 @@ pub fn lex(src: &[u8]) -> Result<Vec<Token>, SyntaxError> {
     if src.contains(&0) {
         return invalid("input contains a NUL byte");
     }
-    let mut lx = Lexer { src, pos: 0 };
+    let mut lx = Lexer {
+        src,
+        pos: 0,
+        joins_next_line: false,
+    };
     let mut out = Vec::new();
     loop {
         lx.skip_blanks();
         let start = lx.pos;
         let Some(c) = lx.peek() else {
-            if src.ends_with(b"\\\n") && !src.ends_with(b"\\\\\n") {
+            if lx.joins_next_line {
                 return incomplete("unexpected end of input after `\\`");
             }
             return Ok(out);
@@ -85,6 +89,10 @@ pub fn lex(src: &[u8]) -> Result<Vec<Token>, SyntaxError> {
 struct Lexer<'a> {
     src: &'a [u8],
     pos: usize,
+    /// The input ends in an escaped newline, so the next line belongs to it.
+    /// The last bytes alone cannot tell: in `\\` the second backslash is
+    /// itself escaped, and in a comment a backslash means nothing.
+    joins_next_line: bool,
 }
 
 impl Lexer<'_> {
@@ -93,6 +101,7 @@ impl Lexer<'_> {
     fn peek(&mut self) -> Option<u8> {
         while self.src[self.pos..].starts_with(b"\\\n") {
             self.pos += 2;
+            self.joins_next_line = self.pos == self.src.len();
         }
         self.src.get(self.pos).copied()
     }
@@ -396,11 +405,24 @@ mod tests {
 
     #[test]
     fn unfinished_input_is_told_apart_from_bad_input() {
-        for src in ["'a", "\"a", "\"a\\", "${a", "a \\\n"] {
+        for src in [
+            "'a",
+            "\"a",
+            "\"a\\",
+            "${a",
+            "a \\\n",
+            "a\\\\\\\n",
+            "a >\\\n",
+            "a # b\n\\\n",
+        ] {
             assert!(
                 matches!(lex(src.as_bytes()), Err(SyntaxError::Incomplete(_))),
                 "{src}"
             );
+        }
+        // An escaped backslash, or one in a comment, joins nothing.
+        for src in ["a\\\\\n", "a # b \\\n", "'a\\'\n", "# \\\\\\\n"] {
+            assert!(lex(src.as_bytes()).is_ok(), "{src}");
         }
         for src in ["a << b", "$(ls)", "`ls`", "${a:-b}", "a\0b"] {
             assert!(

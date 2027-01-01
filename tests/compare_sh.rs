@@ -384,6 +384,9 @@ const SAME: &[(&str, &[&str])] = &[
             "echo a \\\n# b\necho c",
             "\\\necho a\\\n",
             "echo a |\\\ncat; true &&\\\n\\\necho b",
+            "args a\\\\\\\nb c; args a\\\\\nargs b",
+            "args \"a\\\\\\\nb\" 'a\\\\\\\nb'; >f\\\\\\\ng; ls",
+            "true # a \\\nargs b #\\\\\\\nargs c",
         ],
     ),
     (
