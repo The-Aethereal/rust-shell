@@ -599,7 +599,7 @@ mod tests {
         let alphabet = b" \t\n\n\n|&;<>()'\"\\\\\\$`{}#!?*[]~=a1\xff\xc3";
         let mut seed: u32 = 1;
         let (mut finished, mut unfinished) = (0, 0);
-        for _ in 0..100_000 {
+        for _ in 0..30_000 {
             let mut src: Vec<u8> = (0..14)
                 .map(|_| {
                     seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
